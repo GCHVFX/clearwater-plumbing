@@ -103,3 +103,99 @@ Updated: 2026-09-12 01:07 PT
   all 12 routes generated); grep confirmed no remaining `mailto`/
   `CONTRACTOR.email` reference in the file.
 - Committed and pushed to `main`.
+
+
+## Audit: quote intake status (2026-12-08 21:15 PT, Claude Opus 5.5, read-only)
+
+**Supersedes** "Guided quote form ... is integrated with TradePulse" under Current work above.
+
+- Quote intake is **disconnected by design**, not broken by accident. TradePulse Stage 0B
+  Slice 5 (F5, closed 2026-09-26, Greg's Option C) removed `SUPABASE_URL`, the service-role
+  variable, `TP_BUSINESS_ID` and `TP_ADMIN_SECRET` from the Clearwater Vercel project, revoked
+  the shared secret, disabled legacy JWT keys and deleted local `.env.local` copies.
+  Source: `tradepulse-estimates/HANDOFF.md` Slice 5 section.
+- Consequence: `app/api/quote/route.ts` calls `getSupabaseAdmin()`, which throws on the missing
+  env vars, so every live submission returns HTTP 500. `/admin/estimates` and `/admin/pricebook`
+  are dead for the same reason. The June business id `273169f5-...` no longer exists.
+- The old design (website holds a TradePulse service-role key and writes `tpe_estimates`
+  directly) must not be restored. It was the F5 security finding.
+- TradePulse Stage 0C is a hard prerequisite before any intake path is reconnected: inbound
+  quote drafts carry no pricing, and "Create Estimate" must not change status before the first
+  pricing save. Per TradePulse HANDOFF: do not demo quote-to-estimate conversion until 0C.
+- Front-end only: the guided form on `/contact` still deploys and renders; `/quote` is a 404.
+- No production test submission was made (it would only hit the 500). No code, env or data
+  changed during this audit. Local working tree has pre-existing uncommitted edits to
+  `AGENTS.md` and `CLAUDE.md`, left untouched.
+
+### Next action
+- Decide the reconnection design: a scoped public intake endpoint in TradePulse (per-business
+  token, server-side validation, no service-role key on contractor sites), plus Stage 0C.
+  The same endpoint would serve any HVAC funnel or agency CRM integration.
+
+
+## Quote intake via Resend email; admin surface removed (2026-12-13 01:40 PT, Claude Opus 5.5)
+
+**Supersedes** the "every live submission returns HTTP 500" state in the audit above.
+
+Source handoffs: Claude Chat (Claude Opus 5.5, Effort Unknown, Session type Other) and ChatGPT
+review (GPT-6.2, Effort Unknown, Session type Review). The user lifted the do-not-touch rule on
+`app/api/quote/route.ts` for this task only.
+
+### What changed
+- `app/api/quote/route.ts` rewritten: each submission is emailed to the business through the
+  Resend REST API, with photos attached. Multipart parsing, honeypot, field validation, photo
+  type and size checks and the JSON response shape are unchanged, so `GuidedQuoteFlow` needed
+  no change. Success is returned only when Resend responds OK with an email id; any Resend error,
+  timeout (15 s) or missing env var returns the existing friendly 500. The customer's validated
+  email is Reply-To, never From. Logs carry only a request id, photo count, status and error
+  name: no customer data, photo contents or credentials.
+- `MAX_TOTAL_SIZE` lowered to 4 MB because Vercel rejects request bodies over 4.5 MB (413)
+  before the function runs. Resend's own limit (40 MB per email) is not the binding one.
+- `lib/compress-image.ts`: client compression now steps quality and size down until each photo
+  is 750 KB or less (5 x 750 KB stays under 4 MB). Approved by the user.
+- Supabase rate limiting removed. Honeypot kept. No database or rate-limit service added.
+- Deleted (no consumers found): `app/admin/`, `app/api/admin/`, `components/admin/`,
+  `lib/admin-auth.ts`, `lib/pricebook-import.ts`, `lib/supabase.ts`. Uninstalled
+  `@supabase/supabase-js`, `papaparse`, `xlsx`, `@types/papaparse`.
+- Historical docs about the former TradePulse integration (`docs/ARCHITECTURE.md`, `README.md`,
+  `SETUP.md`, `PROJECT-RELATIONSHIPS.md`) left unchanged on purpose.
+
+### Env vars (Vercel, Production)
+- `RESEND_API_KEY`: sending-only Resend key. Should be restricted to the verified domain once
+  one exists; the current key is "All domains" for the test sender.
+- `QUOTE_NOTIFY_EMAIL`: inbox that receives quotes. With the test sender this must be the
+  Resend account owner's email.
+- `QUOTE_FROM_EMAIL`: currently `Clearwater Quotes <onboarding@resend.dev>` (Resend test
+  sender, delivers only to the account owner). Real contractor use needs a domain verified in
+  Resend and a From address on it.
+- Claude could not confirm these are set in Vercel (Vercel API returned 403; CLI not
+  installed). The user approved the push.
+
+### Verification actually run
+- `npm run build`: clean, 7 routes, TypeScript passed (after clearing stale `.next/dev`).
+- Grep of app, components, lib, types, public, package files and next.config.ts for
+  `SUPABASE|TP_BUSINESS_ID|TP_ADMIN_SECRET|tpe_`: only the route comment stating the site must
+  never hold those credentials.
+- Local dev with no keys: valid submission returned 500 and logged the missing env names;
+  short description returned 400; honeypot returned 200 fake success.
+- **Not run:** a local submission with real Resend keys (the dev server exited before a
+  submission was made), the new compression in a real browser, and Resend delivery with an
+  attachment. The user chose to push without the local test.
+
+### Known risks
+- No rate limiting. Only the honeypot stands between bots and the Resend quota. Temporary;
+  revisit if spam appears.
+- Test sender only reaches the Resend account owner; not usable for a real contractor.
+- `components/QuoteForm.tsx` is unused dead code that also posts to `/api/quote`.
+
+### Still future work
+- TradePulse reconnection: a scoped public intake endpoint in TradePulse (per-business token,
+  no service-role key on contractor sites) plus TradePulse Stage 0C. Unchanged by this task.
+
+### Next action
+- Production smoke test on clearwater-plumbing-one.vercel.app/contact with one phone photo;
+  confirm the email and attachment arrive. If the form shows the generic error, check the three
+  Vercel env vars and redeploy.
+- Proposed (not committed) CLAUDE.md wording for the quote route line: "app/api/quote/route.ts:
+  edit only with explicit user approval. It emails submissions via Resend and must never hold
+  a TradePulse or Supabase credential."

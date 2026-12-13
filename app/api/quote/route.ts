@@ -1,11 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'crypto';
-import { getSupabaseAdmin } from '@/lib/supabase';
+import { SERVICE_TYPES, LOCATIONS, URGENCY_LEVELS } from '@/types/quote';
+
+// Quote submissions are emailed to the business via Resend.
+// This site must never hold a TradePulse or Supabase credential.
 
 const MAX_PHOTOS = 5;
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
-const MAX_TOTAL_SIZE = 25 * 1024 * 1024;
+// Vercel Functions reject request bodies over 4.5 MB (413, before this code
+// runs). 4 MB of photos leaves headroom for multipart boundaries and the text
+// fields. Resend's own limit (40 MB per email after base64) is far higher.
+const MAX_TOTAL_SIZE = 4 * 1024 * 1024;
+const MAX_FILE_SIZE = MAX_TOTAL_SIZE;
 const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const RESEND_ENDPOINT = 'https://api.resend.com/emails';
+const RESEND_TIMEOUT_MS = 15000;
+
+const GENERIC_ERROR = 'Something went wrong. Please try again or call us directly.';
 
 export async function POST(request: NextRequest) {
   try {
@@ -92,7 +102,7 @@ export async function POST(request: NextRequest) {
       }
       if (photo.size > MAX_FILE_SIZE) {
         return NextResponse.json(
-          { error: `A photo exceeds the 10 MB size limit.` },
+          { error: `A photo exceeds the ${toMb(MAX_FILE_SIZE)} MB size limit.` },
           { status: 400 }
         );
       }
@@ -100,186 +110,217 @@ export async function POST(request: NextRequest) {
     }
     if (totalSize > MAX_TOTAL_SIZE) {
       return NextResponse.json(
-        { error: 'Total upload size exceeds the 25 MB limit.' },
+        { error: `Total upload size exceeds the ${toMb(MAX_TOTAL_SIZE)} MB limit.` },
         { status: 400 }
       );
     }
 
-    const supabase = getSupabaseAdmin();
-
-    const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-      || request.headers.get('x-real-ip')
-      || 'unknown';
-    if (clientIp === 'unknown') {
-      console.warn('[quote] Could not determine client IP for rate limiting');
+    const apiKey = process.env.RESEND_API_KEY;
+    const notifyEmail = process.env.QUOTE_NOTIFY_EMAIL;
+    const fromEmail = process.env.QUOTE_FROM_EMAIL;
+    if (!apiKey || !notifyEmail || !fromEmail) {
+      const missing = [
+        !apiKey && 'RESEND_API_KEY',
+        !notifyEmail && 'QUOTE_NOTIFY_EMAIL',
+        !fromEmail && 'QUOTE_FROM_EMAIL',
+      ].filter(Boolean).join(', ');
+      console.error(`[quote] Email not configured. Missing env: ${missing}`);
+      return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
     }
-    const rlKey = `quote_ip:${clientIp}`;
-    const { data: rlExisting } = await supabase
-      .from('tpe_rate_limits')
-      .select('count, expires_at')
-      .eq('key', rlKey)
-      .eq('action', 'quote-submit')
-      .maybeSingle();
 
-    const now = new Date();
-    const RL_LIMIT = 10;
-    const RL_WINDOW = 3600;
+    const requestId = randomUUID();
 
-    if (rlExisting && new Date(rlExisting.expires_at) > now) {
-      if (rlExisting.count >= RL_LIMIT) {
-        return NextResponse.json(
-          { error: 'Too many requests. Please try again later.' },
-          { status: 429 }
-        );
-      }
-      await supabase
-        .from('tpe_rate_limits')
-        .update({ count: rlExisting.count + 1 })
-        .eq('key', rlKey)
-        .eq('action', 'quote-submit');
-    } else {
-      await supabase.from('tpe_rate_limits').upsert({
-        key: rlKey,
-        action: 'quote-submit',
-        count: 1,
-        expires_at: new Date(now.getTime() + RL_WINDOW * 1000).toISOString(),
+    const fields: QuoteFields = {
+      name: name.trim(),
+      phone: phoneDigits,
+      email: hasValidEmail ? emailTrimmed : '',
+      address: address?.trim() || '',
+      serviceType: labelFor(SERVICE_TYPES, serviceType),
+      location: labelFor(LOCATIONS, location),
+      urgency: labelFor(URGENCY_LEVELS, urgency),
+      description: description.trim(),
+      photoCount: validPhotos.length,
+      requestId,
+    };
+
+    const attachments = await Promise.all(
+      validPhotos.map(async (photo, i) => ({
+        filename: attachmentName(photo, i),
+        content: Buffer.from(await photo.arrayBuffer()).toString('base64'),
+      }))
+    );
+
+    const payload: Record<string, unknown> = {
+      from: fromEmail,
+      to: [notifyEmail],
+      subject: buildSubject(fields),
+      text: buildText(fields),
+      html: buildHtml(fields),
+    };
+    // Customer address goes in Reply-To only, never From. Skip it if it holds
+    // characters that could be read as a list or display name.
+    if (fields.email && /^[^\s@,;<>"()]+@[^\s@,;<>"()]+\.[^\s@,;<>"()]+$/.test(fields.email)) {
+      payload.reply_to = [fields.email];
+    }
+    if (attachments.length > 0) {
+      payload.attachments = attachments;
+    }
+
+    let resendResponse: Response;
+    try {
+      resendResponse = await fetch(RESEND_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
       });
-    }
-
-    const businessId = process.env.TP_BUSINESS_ID;
-    if (!businessId) {
-      console.error('TP_BUSINESS_ID not configured');
-      return NextResponse.json({ error: 'Server configuration error' }, { status: 500 });
-    }
-
-    // --- All-or-nothing submission ---
-
-    const { data: quoteRecord, error: insertError } = await supabase
-      .from('tpe_estimates')
-      .insert({
-        business_id: businessId,
-        status: 'needs_review',
-        source: 'website_quote',
-        customer_name: name,
-        customer_phone: phone || '',
-        customer_email: email || '',
-        job_address: address || '',
-        service_type: serviceType || 'unknown',
-        location: location || 'unknown',
-        urgency: urgency || 'unknown',
-        description,
-      })
-      .select('id')
-      .single();
-
-    if (insertError || !quoteRecord) {
-      console.error('Estimate insert failed:', insertError?.message);
+    } catch (err) {
+      const reason = err instanceof Error ? err.name : 'Unknown';
+      console.error(`[quote] Resend request failed: ${reason} (requestId ${requestId})`);
       return NextResponse.json(
-        { error: 'We couldn\'t save your request. Please try again or call us directly.' },
+        { error: 'We couldn\'t send your request. Please try again or call us directly.' },
         { status: 500 }
       );
     }
 
-    const estimateId = quoteRecord.id;
-    const uploadedPaths: string[] = [];
+    const resendBody = (await resendResponse.json().catch(() => null)) as
+      | { id?: string; name?: string }
+      | null;
 
-    if (validPhotos.length > 0) {
-      let uploadFailed = false;
-
-      for (const photo of validPhotos) {
-        const safeName = photo.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const storagePath = `${businessId}/${estimateId}/${randomUUID()}_${safeName}`;
-        const buffer = Buffer.from(await photo.arrayBuffer());
-
-        const { error: uploadError } = await supabase.storage
-          .from('tpe-estimate-photos')
-          .upload(storagePath, buffer, {
-            contentType: photo.type,
-            upsert: false,
-          });
-
-        if (uploadError) {
-          console.error('Photo upload failed:', uploadError.message);
-          uploadFailed = true;
-          break;
-        }
-
-        uploadedPaths.push(storagePath);
-      }
-
-      if (uploadFailed) {
-        await rollback(supabase, estimateId, uploadedPaths);
-        return NextResponse.json(
-          { error: 'We couldn\'t upload your photos. Please try again or call us directly.' },
-          { status: 500 }
-        );
-      }
-
-      const photoRecords = uploadedPaths.map((path, i) => ({
-        estimate_id: estimateId,
-        storage_path: path,
-        original_filename: validPhotos[i].name,
-        mime_type: validPhotos[i].type,
-        file_size: validPhotos[i].size,
-      }));
-
-      const { error: photoInsertError } = await supabase
-        .from('tpe_estimate_photos')
-        .insert(photoRecords);
-
-      if (photoInsertError) {
-        console.error('Photo records insert failed:', photoInsertError.message);
-        await rollback(supabase, estimateId, uploadedPaths);
-        return NextResponse.json(
-          { error: 'We couldn\'t save your request. Please try again or call us directly.' },
-          { status: 500 }
-        );
-      }
-
-      await supabase
-        .from('tpe_estimates')
-        .update({ include_photos: true })
-        .eq('id', estimateId);
+    // Success only when Resend accepted the email and returned its id.
+    if (!resendResponse.ok || !resendBody?.id) {
+      // Log status and error type only: Resend messages can echo addresses.
+      console.error(
+        `[quote] Resend rejected email: status ${resendResponse.status}, ` +
+        `type ${resendBody?.name ?? 'unknown'} (requestId ${requestId})`
+      );
+      return NextResponse.json(
+        { error: 'We couldn\'t send your request. Please try again or call us directly.' },
+        { status: 500 }
+      );
     }
 
-    console.log('Estimate saved:', {
-      estimateId,
-      serviceType: serviceType || 'unknown',
-      urgency: urgency || 'unknown',
-      photosUploaded: uploadedPaths.length,
-      source: 'website_quote',
-    });
+    console.log(
+      `[quote] Sent: requestId ${requestId}, photos ${validPhotos.length}`
+    );
 
     return NextResponse.json({
       success: true,
       message: 'Quote request received. We will contact you within 2 hours.',
-      requestId: estimateId,
-      photosReceived: uploadedPaths.length,
+      requestId,
+      photosReceived: validPhotos.length,
     });
   } catch (error) {
-    console.error('Quote API error:', error instanceof Error ? error.message : 'Unknown error');
-    return NextResponse.json(
-      { error: 'Something went wrong. Please try again or call us directly.' },
-      { status: 500 }
-    );
+    console.error('[quote] Unexpected error:', error instanceof Error ? error.name : 'Unknown');
+    return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
   }
 }
 
-async function rollback(
-  supabase: ReturnType<typeof getSupabaseAdmin>,
-  estimateId: string,
-  uploadedPaths: string[],
-) {
-  if (uploadedPaths.length > 0) {
-    const { error } = await supabase.storage
-      .from('tpe-estimate-photos')
-      .remove(uploadedPaths);
-    if (error) console.error('Rollback: storage delete failed:', error.message);
-  }
+interface QuoteFields {
+  name: string;
+  phone: string;
+  email: string;
+  address: string;
+  serviceType: string;
+  location: string;
+  urgency: string;
+  description: string;
+  photoCount: number;
+  requestId: string;
+}
 
-  const { error: deleteError } = await supabase
-    .from('tpe_estimates')
-    .delete()
-    .eq('id', estimateId);
-  if (deleteError) console.error('Rollback: estimate delete failed:', deleteError.message);
+function toMb(bytes: number): number {
+  return Math.round(bytes / (1024 * 1024));
+}
+
+function labelFor(
+  options: ReadonlyArray<{ id: string; label: string }>,
+  value: string | null
+): string {
+  if (!value) return 'Not specified';
+  return options.find((o) => o.id === value)?.label ?? value.slice(0, 50);
+}
+
+function formatPhone(digits: string): string {
+  if (!digits) return '';
+  const d = digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits;
+  if (d.length !== 10) return digits;
+  return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+}
+
+function attachmentName(photo: File, index: number): string {
+  const ext = photo.type.split('/')[1]?.replace('jpeg', 'jpg') || 'img';
+  return `photo-${index + 1}.${ext}`;
+}
+
+function singleLine(value: string, max: number): string {
+  return value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max);
+}
+
+function buildSubject(f: QuoteFields): string {
+  const urgent = f.urgency === 'Emergency' ? 'URGENT: ' : '';
+  return singleLine(`${urgent}Quote request: ${f.serviceType}, ${f.name}`, 150);
+}
+
+function buildText(f: QuoteFields): string {
+  return [
+    `New quote request (${f.requestId})`,
+    '',
+    `Name: ${f.name}`,
+    `Phone: ${formatPhone(f.phone) || 'Not given'}`,
+    `Email: ${f.email || 'Not given'}`,
+    `Address: ${f.address || 'Not given'}`,
+    '',
+    `Service: ${f.serviceType}`,
+    `Location: ${f.location}`,
+    `Urgency: ${f.urgency}`,
+    `Photos: ${f.photoCount} attached`,
+    '',
+    'Description:',
+    f.description,
+  ].join('\n');
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildHtml(f: QuoteFields): string {
+  const row = (label: string, value: string) =>
+    `<p style="margin:0 0 12px;font-size:16px;line-height:1.4;">` +
+    `<span style="display:block;font-size:12px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">${label}</span>` +
+    `${value}</p>`;
+
+  const phoneHtml = f.phone
+    ? `<a href="tel:${escapeHtml(f.phone)}" style="color:#2E86C1;">${escapeHtml(formatPhone(f.phone))}</a>`
+    : 'Not given';
+  const emailHtml = f.email
+    ? `<a href="mailto:${escapeHtml(f.email)}" style="color:#2E86C1;">${escapeHtml(f.email)}</a>`
+    : 'Not given';
+
+  return [
+    '<div style="font-family:Arial,Helvetica,sans-serif;color:#1e293b;max-width:560px;margin:0 auto;padding:16px;">',
+    `<h1 style="font-size:20px;color:#1B3A5C;margin:0 0 16px;">New quote request</h1>`,
+    row('Name', escapeHtml(f.name)),
+    row('Phone', phoneHtml),
+    row('Email', emailHtml),
+    row('Address', escapeHtml(f.address) || 'Not given'),
+    '<hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;">',
+    row('Service', escapeHtml(f.serviceType)),
+    row('Location', escapeHtml(f.location)),
+    row('Urgency', escapeHtml(f.urgency)),
+    row('Photos', `${f.photoCount} attached`),
+    '<hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;">',
+    row('Description', `<span style="white-space:pre-wrap;">${escapeHtml(f.description)}</span>`),
+    `<p style="margin:24px 0 0;font-size:12px;color:#94a3b8;">Request ID: ${f.requestId}</p>`,
+    '</div>',
+  ].join('\n');
 }

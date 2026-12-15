@@ -4,12 +4,12 @@ import { isIP } from 'net';
 import { SERVICE_TYPES, LOCATIONS, URGENCY_LEVELS } from '@/types/quote';
 import {
   INTAKE_TIMEOUT_MS,
-  IP_SUBMISSION_LIMIT,
+  IP_REQUEST_LIMIT,
   IP_WINDOW_MS,
   MSG_REFRESH,
   MSG_TOO_MANY,
   buildIntakePayload,
-  createSubmissionLimiter,
+  createIpLimiter,
   homeownerIpFrom,
   intakeConfig,
   intakeDetail,
@@ -45,8 +45,9 @@ const RESEND_TIMEOUT_MS = 15000;
 const GENERIC_ERROR = 'Something went wrong. Please try again or call us directly.';
 const SEND_ERROR = 'We couldn\'t send your request. Please try again or call us directly.';
 
-// Intake path only. Per server instance; see createSubmissionLimiter.
-const allowSubmission = createSubmissionLimiter(IP_SUBMISSION_LIMIT, IP_WINDOW_MS);
+// Intake path only. Best effort and per instance, not a distributed
+// production limiter: see createIpLimiter.
+const allowIpRequest = createIpLimiter(IP_REQUEST_LIMIT, IP_WINDOW_MS);
 
 export async function POST(request: NextRequest) {
   try {
@@ -358,7 +359,7 @@ async function submitToTradePulse(
     request.headers,
     (value) => isIP(value) !== 0 && !value.includes('%')
   );
-  if (!allowSubmission(homeownerIp ?? 'unknown', submissionId, Date.now())) {
+  if (!allowIpRequest(homeownerIp ?? 'unknown', Date.now())) {
     console.warn(`[quote] Rate limited by IP (submission ${submissionId})`);
     return NextResponse.json({ error: MSG_TOO_MANY }, { status: 429 });
   }

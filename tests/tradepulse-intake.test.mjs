@@ -15,7 +15,7 @@ import {
   MSG_TOO_MANY,
   MSG_TRY_AGAIN,
   buildIntakePayload,
-  createSubmissionLimiter,
+  createIpLimiter,
   homeownerIpFrom,
   intakeConfig,
   intakeDetail,
@@ -253,21 +253,23 @@ test('the payload carries the contract fields only, omitting blanks', () => {
   assert.equal('customer_email' in payload, false);
 });
 
-// The in-memory per-IP limiter.
+// The in-memory per-IP limiter (best effort, per instance).
 
-test('the limiter allows 5 new submissions per IP per hour, and retries never count', () => {
-  const allow = createSubmissionLimiter(5, 60_000);
-  const ids = ['a', 'b', 'c', 'd', 'e'];
-  for (const id of ids) assert.equal(allow('203.0.113.7', id, 1000), true, id);
-  assert.equal(allow('203.0.113.7', 'f', 1000), false, 'sixth new submission');
-  assert.equal(allow('203.0.113.7', 'c', 2000), true, 'retry of a counted submission');
-  assert.equal(allow('198.51.100.1', 'f', 2000), true, 'another IP has its own count');
-  assert.equal(allow('203.0.113.7', 'f', 61_001), true, 'window passed');
+test('the limiter allows 5 requests per IP per hour, retries included', () => {
+  const allow = createIpLimiter(5, 60_000);
+  for (let i = 1; i <= 5; i++) assert.equal(allow('203.0.113.7', 1000), true, `request ${i}`);
+  assert.equal(allow('203.0.113.7', 2000), false, 'sixth request, even a retry of the same submission');
+  assert.equal(allow('203.0.113.7', 3000), false, 'a refused request is not recorded but stays refused');
+  assert.equal(allow('198.51.100.1', 2000), true, 'another IP has its own count');
+  assert.equal(allow('203.0.113.7', 60_999), false, 'still inside the window');
+  for (let i = 1; i <= 5; i++) assert.equal(allow('203.0.113.7', 61_000), true, `new window request ${i}`);
+  assert.equal(allow('203.0.113.7', 61_000), false, 'new window full');
 });
 
 test('the limiter stays bounded in memory', () => {
-  const allow = createSubmissionLimiter(5, 60_000, 3);
-  for (const ip of ['1', '2', '3', '4', '5']) assert.equal(allow(ip, 'x', 1000), true);
+  const allow = createIpLimiter(5, 60_000, 3);
+  for (const ip of ['1', '2', '3', '4', '5']) assert.equal(allow(ip, 1000), true);
   // The oldest key was dropped to make room, so it starts a fresh count.
-  for (const id of ['a', 'b', 'c', 'd', 'e']) assert.equal(allow('1', id, 1000), true);
+  for (let i = 0; i < 5; i++) assert.equal(allow('1', 1000), true);
+  assert.equal(allow('1', 1000), false);
 });

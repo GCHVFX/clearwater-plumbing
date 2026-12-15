@@ -15,8 +15,8 @@
 export const INTAKE_TIMEOUT_MS = 8000;
 /** A person cannot finish the six-step form faster than this. */
 export const MIN_FILL_MS = 3000;
-/** New submissions per homeowner IP per hour, per server instance (best effort). */
-export const IP_SUBMISSION_LIMIT = 5;
+/** Requests per homeowner IP per hour on the intake path: per instance, best effort. */
+export const IP_REQUEST_LIMIT = 5;
 export const IP_WINDOW_MS = 60 * 60 * 1000;
 
 export const INTAKE_NAME_MAX = 100;
@@ -236,45 +236,48 @@ export function mapIntakeOutcome(attempt: IntakeAttempt): IntakeOutcome {
 }
 
 /**
- * Per-IP limit on distinct submissions. A retry of a submission_id already
- * counted is always allowed and counts nothing, so a homeowner retrying after
- * an error is never locked out by their own retries.
+ * Per-IP request limit for the intake preview path: at most `limit` requests
+ * per key in a rolling window. Every request counts, retries included, so one
+ * IP cannot reach TradePulse or the fallback email more than `limit` times an
+ * hour. A refused request is not recorded.
  *
- * Kept in memory: each server instance has its own count and loses it when
- * the instance recycles. Best effort by design (Greg, 2026-12-14).
+ * Best effort and per instance: the counts live in this server instance's
+ * memory, are not shared with other instances and are lost when the instance
+ * recycles. This is NOT a reliable distributed production rate limiter.
+ * Reassess production-grade rate limiting before Clearwater's live
+ * integration is enabled (Greg, 2026-12-14). Memory is bounded by maxKeys.
  */
-export function createSubmissionLimiter(limit: number, windowMs: number, maxKeys = 5000) {
-  const seen = new Map<string, Map<string, number>>();
+export function createIpLimiter(limit: number, windowMs: number, maxKeys = 5000) {
+  const seen = new Map<string, number[]>();
 
-  const prune = (entries: Map<string, number>, cutoff: number) => {
-    for (const [id, at] of entries) {
-      if (at <= cutoff) entries.delete(id);
-    }
-  };
+  const recent = (times: number[], cutoff: number) => times.filter((at) => at > cutoff);
 
-  return function allow(key: string, submissionId: string, now: number): boolean {
+  return function allow(key: string, now: number): boolean {
     const cutoff = now - windowMs;
-    let entries = seen.get(key);
-    if (entries) {
-      prune(entries, cutoff);
-      if (entries.has(submissionId)) return true;
-      if (entries.size >= limit) return false;
-    } else {
-      if (seen.size >= maxKeys) {
-        for (const [k, e] of seen) {
-          prune(e, cutoff);
-          if (e.size === 0) seen.delete(k);
-        }
-        // Still full: drop the oldest key rather than grow without bound.
-        if (seen.size >= maxKeys) {
-          const oldest = seen.keys().next().value;
-          if (oldest !== undefined) seen.delete(oldest);
-        }
+    const existing = seen.get(key);
+    if (existing) {
+      const times = recent(existing, cutoff);
+      if (times.length >= limit) {
+        seen.set(key, times);
+        return false;
       }
-      entries = new Map();
-      seen.set(key, entries);
+      times.push(now);
+      seen.set(key, times);
+      return true;
     }
-    entries.set(submissionId, now);
+    if (seen.size >= maxKeys) {
+      for (const [k, times] of seen) {
+        const kept = recent(times, cutoff);
+        if (kept.length === 0) seen.delete(k);
+        else seen.set(k, kept);
+      }
+      // Still full: drop the oldest key rather than grow without bound.
+      if (seen.size >= maxKeys) {
+        const oldest = seen.keys().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+    }
+    seen.set(key, [now]);
     return true;
   };
 }

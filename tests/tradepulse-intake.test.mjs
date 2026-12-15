@@ -2,8 +2,9 @@
 // Run: npm test  (node --test; Node 24 strips the TypeScript types itself).
 //
 // This repo has no test framework or route-level harness, so these cover the
-// pure decisions only: the gate, the outcome mapping, the limiter and the
-// field rules. The route wiring was checked by reading and type checking.
+// pure decisions only: the gate, the outcome mapping and delivery channel, the
+// submission identity, the limiter and the field rules. The route and form
+// wiring were checked by type checking and a local run against a mock.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +15,9 @@ import {
   MSG_NO_PHOTOS,
   MSG_TOO_MANY,
   MSG_TRY_AGAIN,
+  STORED_SUBMISSION_KEY,
   buildIntakePayload,
+  classifyFetchError,
   createIpLimiter,
   homeownerIpFrom,
   intakeConfig,
@@ -25,7 +28,13 @@ import {
   isIntakeEnabled,
   isSubmissionId,
   mapIntakeOutcome,
+  newSubmissionId,
+  parseChannel,
+  parseStoredSubmission,
+  submissionFingerprint,
+  submissionFor,
 } from '../lib/tradepulse-intake.ts';
+import { formatPhoneInput } from '../lib/phone-input.ts';
 import { SERVICE_TYPES, LOCATIONS, URGENCY_LEVELS } from '../types/quote.ts';
 
 const URL_OK = 'https://tradepulse-estimates.com/api/intake/quote-request';
@@ -87,7 +96,7 @@ test('200 duplicate with the contract body is stored', () => {
   );
 });
 
-test('a 200 or 201 with a body outside the contract is an error with retry, never a fallback', () => {
+test('a 200 or 201 with a body outside the contract is unconfirmed: retry TradePulse, never fall back', () => {
   const bad = [
     [201, null],
     [201, 'ok'],
@@ -102,10 +111,11 @@ test('a 200 or 201 with a body outside the contract is an error with retry, neve
     [200, { ok: true, requestId: REQUEST_ID, duplicate: false }],
   ];
   for (const [status, body] of bad) {
-    const outcome = mapIntakeOutcome({ kind: 'response', status, body });
-    assert.equal(outcome.type, 'rejected', JSON.stringify([status, body]));
-    assert.equal(outcome.message, MSG_TRY_AGAIN);
-    assert.equal(outcome.logReason, 'invalid_success_body');
+    assert.deepEqual(
+      mapIntakeOutcome({ kind: 'response', status, body }),
+      { type: 'uncertain', reason: 'invalid_success_body' },
+      JSON.stringify([status, body])
+    );
   }
 });
 
@@ -134,7 +144,7 @@ test('no 4xx status ever falls back to email', () => {
   }
 });
 
-test('5xx, a timeout and a network error fall back to email', () => {
+test('only proof that TradePulse does not have it falls back: 5xx, a redirect, no connection', () => {
   for (let status = 500; status <= 599; status++) {
     assert.deepEqual(
       mapIntakeOutcome({ kind: 'response', status, body: null }),
@@ -142,18 +152,136 @@ test('5xx, a timeout and a network error fall back to email', () => {
       `status ${status}`
     );
   }
-  assert.deepEqual(mapIntakeOutcome({ kind: 'timeout' }), { type: 'fallback', reason: 'timeout' });
-  assert.deepEqual(mapIntakeOutcome({ kind: 'network_error' }), { type: 'fallback', reason: 'network_error' });
-});
-
-test('any other status (other 2xx, 1xx, a refused redirect) is treated as 5xx', () => {
-  for (const status of [100, 202, 204, 206, 301, 302, 307, 308, 600]) {
+  for (const status of [300, 301, 302, 303, 307, 308, 399]) {
     assert.deepEqual(
-      mapIntakeOutcome({ kind: 'response', status, body: { ok: true, requestId: REQUEST_ID } }),
-      { type: 'fallback', reason: 'unexpected_status' },
+      mapIntakeOutcome({ kind: 'response', status, body: null }),
+      { type: 'fallback', reason: 'redirect' },
       `status ${status}`
     );
   }
+  assert.deepEqual(mapIntakeOutcome({ kind: 'not_sent' }), { type: 'fallback', reason: 'not_sent' });
+});
+
+test('a timeout or mid-request failure may have stored it: unconfirmed, never a fallback', () => {
+  assert.deepEqual(mapIntakeOutcome({ kind: 'uncertain', reason: 'timeout' }), { type: 'uncertain', reason: 'timeout' });
+  assert.deepEqual(
+    mapIntakeOutcome({ kind: 'uncertain', reason: 'network_error' }),
+    { type: 'uncertain', reason: 'network_error' }
+  );
+});
+
+test('any other status (other 2xx, 1xx, out of range) is unconfirmed, never a fallback', () => {
+  for (const status of [100, 202, 204, 206, 600]) {
+    assert.deepEqual(
+      mapIntakeOutcome({ kind: 'response', status, body: { ok: true, requestId: REQUEST_ID } }),
+      { type: 'uncertain', reason: `status_${status}` },
+      `status ${status}`
+    );
+  }
+});
+
+function fetchFailure(cause) {
+  return Object.assign(new TypeError('fetch failed'), { cause });
+}
+
+test('only a connection that never opened counts as not sent', () => {
+  for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'CERT_HAS_EXPIRED']) {
+    assert.deepEqual(classifyFetchError(fetchFailure({ code })), { kind: 'not_sent' }, code);
+  }
+  assert.deepEqual(
+    classifyFetchError(fetchFailure({ errors: [{ code: 'ECONNREFUSED' }, { code: 'EHOSTUNREACH' }] })),
+    { kind: 'not_sent' }
+  );
+  const timeout = Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+  assert.deepEqual(classifyFetchError(timeout), { kind: 'uncertain', reason: 'timeout' });
+  for (const cause of [{ code: 'ECONNRESET' }, { code: 'UND_ERR_SOCKET' }, {}, undefined, { errors: [{ code: 'ECONNREFUSED' }, { code: 'ECONNRESET' }] }]) {
+    assert.deepEqual(
+      classifyFetchError(fetchFailure(cause)),
+      { kind: 'uncertain', reason: 'network_error' },
+      JSON.stringify(cause)
+    );
+  }
+  assert.deepEqual(classifyFetchError('not an error'), { kind: 'uncertain', reason: 'network_error' });
+});
+
+// One submission, one channel, one payload.
+
+const SUBMISSION = {
+  name: 'Pat Lee', phoneDigits: '6045550123', email: 'pat@example.com', address: '1 Main St',
+  serviceType: 'repair', location: 'surrey', urgency: 'today', description: 'Water heater leaking.',
+};
+
+test('a retry of the same details keeps its id and channel', () => {
+  const fp = submissionFingerprint(SUBMISSION);
+  let made = 0;
+  const first = submissionFor(null, fp, () => `id-${++made}`);
+  assert.deepEqual(first, { id: 'id-1', fingerprint: fp, channel: null });
+  const held = { ...first, channel: 'email' };
+  assert.equal(submissionFor(held, fp, () => `id-${++made}`), held);
+  // Whitespace the server trims away is the same delivery.
+  const padded = submissionFingerprint({ ...SUBMISSION, name: '  Pat Lee ', description: 'Water heater leaking.\n' });
+  assert.equal(padded, fp);
+  assert.equal(made, 1);
+});
+
+test('changed details are a new submission with a new id and no channel', () => {
+  const fp = submissionFingerprint(SUBMISSION);
+  const held = { id: 'old', fingerprint: fp, channel: 'tradepulse' };
+  for (const key of Object.keys(SUBMISSION)) {
+    const changed = submissionFingerprint({ ...SUBMISSION, [key]: `${SUBMISSION[key]}x` });
+    assert.notEqual(changed, fp, key);
+    assert.deepEqual(submissionFor(held, changed, () => 'new'), { id: 'new', fingerprint: changed, channel: null }, key);
+  }
+});
+
+test('channels parse strictly', () => {
+  assert.equal(parseChannel('tradepulse'), 'tradepulse');
+  assert.equal(parseChannel('email'), 'email');
+  for (const v of [null, undefined, '', 'Email', 'sms', 1, {}]) assert.equal(parseChannel(v), null);
+});
+
+test('a submission id is a v4 UUID, with or without crypto.randomUUID', () => {
+  assert.ok(isSubmissionId(newSubmissionId()));
+  const original = globalThis.crypto.randomUUID;
+  try {
+    globalThis.crypto.randomUUID = undefined;
+    const id = newSubmissionId();
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    globalThis.crypto.randomUUID = original;
+  }
+});
+
+test('a stored submission reads back only when well formed', () => {
+  const id = '3f1c2b9a-8d7e-4c6b-9a5f-1e2d3c4b5a69';
+  const good = { id, channel: 'tradepulse', fields: SUBMISSION };
+  assert.equal(STORED_SUBMISSION_KEY, 'clearwater-quote-pending');
+  assert.deepEqual(parseStoredSubmission(JSON.stringify(good)), good);
+  assert.deepEqual(parseStoredSubmission(JSON.stringify({ ...good, id: id.toUpperCase(), channel: null })), { ...good, channel: null });
+  const bad = [
+    null, '', 'not json', '[]', 'null',
+    JSON.stringify({ ...good, id: 'abc' }),
+    JSON.stringify({ ...good, channel: 'sms' }),
+    JSON.stringify({ ...good, fields: null }),
+    JSON.stringify({ ...good, fields: { ...SUBMISSION, name: 3 } }),
+    JSON.stringify({ ...good, fields: { ...SUBMISSION, description: 'd'.repeat(5001) } }),
+    JSON.stringify({ id, channel: null, fields: { name: 'Pat' } }),
+  ];
+  for (const raw of bad) assert.equal(parseStoredSubmission(raw), null, String(raw).slice(0, 60));
+  // Only the known fields come back.
+  const extra = parseStoredSubmission(JSON.stringify({ ...good, fields: { ...SUBMISSION, other: 'x' } }));
+  assert.deepEqual(Object.keys(extra.fields).sort(), Object.keys(SUBMISSION).sort());
+});
+
+test('a pasted or autofilled +1 number keeps all ten digits', () => {
+  assert.equal(formatPhoneInput('+1 (604) 555-0123'), '(604) 555-0123');
+  assert.equal(formatPhoneInput('1-604-555-0123'), '(604) 555-0123');
+  assert.equal(formatPhoneInput('16045550123'), '(604) 555-0123');
+  assert.equal(formatPhoneInput('6045550123'), '(604) 555-0123');
+  assert.equal(formatPhoneInput('604555012345'), '(604) 555-0123');
+  assert.equal(formatPhoneInput('604'), '604');
+  assert.equal(formatPhoneInput('60455'), '(604) 55');
+  assert.equal(formatPhoneInput(''), '');
 });
 
 // Bots, photos and fields.
@@ -193,6 +321,10 @@ test('field rules match what TradePulse accepts', () => {
   assert.match(intakeFieldError({ ...FIELDS, phoneDigits: '60455501234' }), /phone/);
   assert.match(intakeFieldError({ ...FIELDS, email: 'pat@example' }), /email/);
   assert.match(intakeFieldError({ ...FIELDS, email: 'pat,lee@example.com' }), /email/);
+  const longest = `${'p'.repeat(242)}@example.com`;
+  assert.equal(longest.length, 254);
+  assert.equal(intakeFieldError({ ...FIELDS, email: longest }), null);
+  assert.match(intakeFieldError({ ...FIELDS, email: `p${longest}` }), /254 characters/);
   assert.match(intakeFieldError({ ...FIELDS, address: 'a'.repeat(201) }), /address/);
   assert.match(intakeFieldError({ ...FIELDS, description: 'd'.repeat(INTAKE_DESCRIPTION_MAX + 1) }), /description/);
 });

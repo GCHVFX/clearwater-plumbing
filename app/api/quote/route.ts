@@ -6,9 +6,12 @@ import {
   INTAKE_TIMEOUT_MS,
   IP_REQUEST_LIMIT,
   IP_WINDOW_MS,
+  MSG_OUTDATED_FORM,
   MSG_REFRESH,
   MSG_TOO_MANY,
+  MSG_UNCONFIRMED,
   buildIntakePayload,
+  classifyFetchError,
   createIpLimiter,
   homeownerIpFrom,
   intakeConfig,
@@ -18,7 +21,9 @@ import {
   isFilledTooFast,
   isSubmissionId,
   mapIntakeOutcome,
+  parseChannel,
   type IntakeAttempt,
+  type IntakeChannel,
   type IntakeConfig,
 } from '@/lib/tradepulse-intake';
 
@@ -63,17 +68,19 @@ export async function POST(request: NextRequest) {
 
     const intake = intakeConfig(process.env);
 
-    // A tripped honeypot, or on the intake path a form filled faster than a
-    // person can, gets the normal success response and nothing is sent.
+    // A tripped honeypot gets the normal success response and nothing is sent.
     const honeypot = formData.get('honeypot') as string | null;
-    const tooFast = intake !== null && isFilledTooFast(formData.get('fillMs') as string | null);
-    if (honeypot || tooFast) {
-      return NextResponse.json({
-        success: true,
-        message: 'Quote request received.',
-        requestId: randomUUID(),
-        photosReceived: 0,
-      });
+    if (honeypot) return spamSuccess();
+
+    if (intake) {
+      // A form loaded before the intake was switched on sends no submission
+      // id. Tell the homeowner instead of treating it as spam and dropping it.
+      if (!isSubmissionId(formData.get('submissionId'))) {
+        console.warn('[quote] Outdated form on the intake path: no submission id');
+        return NextResponse.json({ error: MSG_OUTDATED_FORM }, { status: 409 });
+      }
+      // Filled faster than a person can: the normal success, nothing sent.
+      if (isFilledTooFast(formData.get('fillMs') as string | null)) return spamSuccess();
     }
 
     const name = formData.get('name') as string | null;
@@ -125,6 +132,7 @@ export async function POST(request: NextRequest) {
     if (intake) {
       return await submitToTradePulse(request, intake, {
         submissionId: formData.get('submissionId') as string | null,
+        channel: parseChannel(formData.get('channel')),
         name: name.trim(),
         phoneDigits,
         email: hasValidEmail ? emailTrimmed : '',
@@ -312,6 +320,7 @@ async function sendQuoteEmail(
 
 interface IntakeSubmission {
   submissionId: string | null;
+  channel: IntakeChannel | null;
   name: string;
   phoneDigits: string;
   email: string;
@@ -381,56 +390,71 @@ async function submitToTradePulse(
     details,
   });
 
-  let attempt: IntakeAttempt;
-  try {
-    const response = await fetch(config.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      // Never follow a redirect: it would send the credential to another host.
-      redirect: 'manual',
-      signal: AbortSignal.timeout(INTAKE_TIMEOUT_MS),
-    });
-    const isSuccessStatus = response.status === 200 || response.status === 201;
-    const body = isSuccessStatus ? await response.json().catch(() => null) : null;
-    attempt = { kind: 'response', status: response.status, body };
-  } catch (err) {
-    attempt = err instanceof Error && err.name === 'TimeoutError'
-      ? { kind: 'timeout' }
-      : { kind: 'network_error' };
-  }
-
-  const outcome = mapIntakeOutcome(attempt);
-
-  if (outcome.type === 'stored') {
-    console.log(
-      `[quote] Stored in TradePulse: submission ${submissionId}, duplicate ${outcome.duplicate}`
-    );
-    return intakeSuccess(submissionId);
-  }
-
-  if (outcome.type === 'rejected') {
-    if (outcome.logReason === 'unauthorized') {
-      console.error(
-        `[quote] TradePulse refused the intake credential (401). Check TRADEPULSE_INTAKE_KEY ` +
-        `in Vercel Preview (submission ${submissionId})`
-      );
-    } else {
-      console.error(`[quote] TradePulse rejected: ${outcome.logReason} (submission ${submissionId})`);
+  // One submission, one channel. A submission held to TradePulse (an earlier
+  // attempt may have reached it) never falls back to email; one held to email
+  // (an earlier fallback may have been sent) never goes to TradePulse.
+  if (s.channel !== 'email') {
+    let attempt: IntakeAttempt;
+    try {
+      const response = await fetch(config.url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        // Never follow a redirect: it would send the credential to another host.
+        redirect: 'manual',
+        signal: AbortSignal.timeout(INTAKE_TIMEOUT_MS),
+      });
+      const isSuccessStatus = response.status === 200 || response.status === 201;
+      const body = isSuccessStatus ? await response.json().catch(() => null) : null;
+      attempt = { kind: 'response', status: response.status, body };
+    } catch (err) {
+      attempt = classifyFetchError(err);
     }
-    return NextResponse.json({ error: outcome.message }, { status: outcome.httpStatus });
+
+    const outcome = mapIntakeOutcome(attempt);
+
+    if (outcome.type === 'stored') {
+      console.log(
+        `[quote] Stored in TradePulse: submission ${submissionId}, duplicate ${outcome.duplicate}`
+      );
+      return intakeSuccess(submissionId);
+    }
+
+    if (outcome.type === 'rejected') {
+      if (outcome.logReason === 'unauthorized') {
+        console.error(
+          `[quote] TradePulse refused the intake credential (401). Check TRADEPULSE_INTAKE_KEY ` +
+          `in Vercel Preview (submission ${submissionId})`
+        );
+      } else {
+        console.error(`[quote] TradePulse rejected: ${outcome.logReason} (submission ${submissionId})`);
+      }
+      return NextResponse.json({ error: outcome.message }, { status: outcome.httpStatus });
+    }
+
+    if (outcome.type === 'uncertain' || s.channel === 'tradepulse') {
+      const reason = outcome.type === 'uncertain' ? outcome.reason : `${outcome.reason}, held to TradePulse`;
+      console.warn(`[quote] TradePulse delivery unconfirmed: ${reason} (submission ${submissionId})`);
+      return NextResponse.json({ error: MSG_UNCONFIRMED, channel: 'tradepulse' }, { status: 503 });
+    }
+
+    console.warn(`[quote] TradePulse unavailable: ${outcome.reason} (submission ${submissionId})`);
+  } else {
+    console.warn(`[quote] Retrying the fallback email (submission ${submissionId})`);
   }
 
-  // TradePulse unavailable: email the contractor instead. A timeout can come
-  // after TradePulse stored the request, so the email carries the same
-  // submission id, and the idempotency key stops a retry from sending twice.
-  console.warn(`[quote] TradePulse unavailable: ${outcome.reason} (submission ${submissionId})`);
+  // TradePulse definitely does not have this submission: email the
+  // contractor instead. The idempotency key and an unchanged payload stop a
+  // retry from sending it twice; changed details arrive under a new id.
   const emailConfig = resendConfig();
   if (!emailConfig) {
-    return NextResponse.json({ error: SEND_ERROR }, { status: 500 });
+    return NextResponse.json(
+      s.channel === 'email' ? { error: SEND_ERROR, channel: 'email' } : { error: SEND_ERROR },
+      { status: 500 }
+    );
   }
   const fields: QuoteFields = {
     name: s.name,
@@ -454,10 +478,20 @@ async function submitToTradePulse(
     `clearwater-quote-fallback/${submissionId}`
   );
   if (!sent) {
-    return NextResponse.json({ error: SEND_ERROR }, { status: 500 });
+    // Resend may have accepted it before the failure: retries stay on email.
+    return NextResponse.json({ error: SEND_ERROR, channel: 'email' }, { status: 500 });
   }
   console.log(`[quote] Fallback email sent (submission ${submissionId})`);
   return intakeSuccess(submissionId);
+}
+
+function spamSuccess(): NextResponse {
+  return NextResponse.json({
+    success: true,
+    message: 'Quote request received.',
+    requestId: randomUUID(),
+    photosReceived: 0,
+  });
 }
 
 function toMb(bytes: number): number {

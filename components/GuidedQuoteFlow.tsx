@@ -8,9 +8,19 @@ import { compressImage } from '@/lib/compress-image';
 import {
   INTAKE_ADDRESS_MAX,
   INTAKE_DESCRIPTION_MAX,
+  INTAKE_EMAIL_MAX,
   INTAKE_NAME_MAX,
+  STORED_SUBMISSION_KEY,
   intakeFieldError,
+  newSubmissionId,
+  parseChannel,
+  parseStoredSubmission,
+  submissionFingerprint,
+  submissionFor,
+  type PendingSubmission,
+  type SubmissionFields,
 } from '@/lib/tradepulse-intake';
+import { formatPhoneInput } from '@/lib/phone-input';
 import Icon from '@/components/Icon';
 
 const TOTAL_STEPS = 6;
@@ -23,13 +33,6 @@ interface PhotoPreview {
 }
 
 const STEP_LABELS = ['Service', 'Location', 'Urgency', 'Photos', 'Details', 'Contact'];
-
-function formatPhone(value: string): string {
-  const digits = value.replace(/\D/g, '').slice(0, 10);
-  if (digits.length <= 3) return digits;
-  if (digits.length <= 6) return `(${digits.slice(0, 3)}) ${digits.slice(3)}`;
-  return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
-}
 
 function phoneDigits(value: string): string {
   return value.replace(/\D/g, '');
@@ -68,14 +71,34 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
-  // Intake mode: one id per inquiry, kept across retries so TradePulse stores
-  // it once; replaced only after a successful submission.
-  const submissionIdRef = useRef<string | null>(null);
+  // One id per inquiry, tied to the exact details sent: a retry of the same
+  // details reuses it (and its delivery channel), changed details get a new
+  // one, and a success clears it. Sent in every mode, so a form loaded before
+  // the intake was switched on still works; the email-only route ignores it.
+  const pendingRef = useRef<PendingSubmission | null>(null);
   const startedAtRef = useRef<number | null>(null);
+  const [restored, setRestored] = useState(false);
 
   useEffect(() => {
     startedAtRef.current = Date.now();
-  }, []);
+    if (!intakeMode) return;
+    // Intake mode only: bring back an unconfirmed submission after a reload,
+    // so the homeowner neither retypes it nor sends it again under a new id.
+    const stored = parseStoredSubmission(readStoredSubmission());
+    if (!stored) return;
+    const f = stored.fields;
+    setServiceType(f.serviceType);
+    setLocation(f.location);
+    setUrgency(f.urgency);
+    setDescription(f.description);
+    setName(f.name);
+    setPhone(formatPhoneInput(f.phoneDigits));
+    setEmail(f.email);
+    setAddress(f.address);
+    pendingRef.current = { id: stored.id, fingerprint: submissionFingerprint(f), channel: stored.channel };
+    setRestored(true);
+    setStep(TOTAL_STEPS);
+  }, [intakeMode]);
 
   useEffect(() => {
     if (error && errorRef.current) {
@@ -148,12 +171,23 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
       formData.append('urgency', request.urgency);
       formData.append('description', request.description);
       formData.append('honeypot', honeypot);
-      if (intakeMode) {
-        if (!submissionIdRef.current) submissionIdRef.current = crypto.randomUUID();
-        formData.append('submissionId', submissionIdRef.current);
-        const startedAt = startedAtRef.current;
-        formData.append('fillMs', startedAt === null ? '' : String(Date.now() - startedAt));
-      }
+      const fields: SubmissionFields = {
+        name: request.customerName,
+        phoneDigits: phoneDigits(request.phone),
+        email: request.email,
+        address: request.address,
+        serviceType: request.serviceType,
+        location: request.location,
+        urgency: request.urgency,
+        description: request.description,
+      };
+      const pending = submissionFor(pendingRef.current, submissionFingerprint(fields), newSubmissionId);
+      pendingRef.current = pending;
+      formData.append('submissionId', pending.id);
+      if (pending.channel) formData.append('channel', pending.channel);
+      const startedAt = startedAtRef.current;
+      formData.append('fillMs', startedAt === null ? '' : String(Date.now() - startedAt));
+      if (intakeMode) writeStoredSubmission(pending, fields);
       for (const photo of request.photos) {
         formData.append('photos', photo);
       }
@@ -164,6 +198,13 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
+        // The server holds a submission to one channel once an attempt may
+        // have delivered it; retries must follow it.
+        const channel = parseChannel(body?.channel);
+        if (channel && pendingRef.current?.id === pending.id) {
+          pendingRef.current = { ...pending, channel };
+          if (intakeMode) writeStoredSubmission(pendingRef.current, fields);
+        }
         if (intakeMode && response.status === 400) {
           // Stay on the form with everything the homeowner typed, so they can
           // go back and fix it. Same submission id on the next try.
@@ -176,7 +217,8 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
       }
       setSubmitted(true);
       // A genuinely new inquiry after this one gets a fresh id.
-      if (intakeMode) submissionIdRef.current = null;
+      pendingRef.current = null;
+      if (intakeMode) clearStoredSubmission();
     } catch (err) {
       setSubmitFailed(true);
       setError(err instanceof Error ? err.message : 'Failed to submit your request. Please try again or give us a call.');
@@ -810,6 +852,11 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
             <p style={{ fontSize: '14px', color: '#64748b', marginBottom: '1.25rem' }}>
               We need at least a phone number or email to send you the estimate.
             </p>
+            {restored && (
+              <p style={{ fontSize: '14px', color: '#1B3A5C', fontWeight: 600, marginBottom: '1rem' }}>
+                We kept the details from your last try. Check them and send your request again.
+              </p>
+            )}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div>
                 <label htmlFor="quote-name" style={labelStyle}>Name</label>
@@ -832,7 +879,7 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
                   type="tel"
                   inputMode="numeric"
                   value={phone}
-                  onChange={(e) => setPhone(formatPhone(e.target.value))}
+                  onChange={(e) => setPhone(formatPhoneInput(e.target.value))}
                   className="gqf-input"
                   style={inputStyle}
                   placeholder="(604) 555-0100"
@@ -851,6 +898,7 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
+                  maxLength={intakeMode ? INTAKE_EMAIL_MAX : undefined}
                   className="gqf-input"
                   style={inputStyle}
                   placeholder="john@example.com"
@@ -979,4 +1027,33 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
       </div>
     </div>
   );
+}
+
+// sessionStorage for an unconfirmed submission (intake mode only). Storage can
+// be unavailable (private browsing, blocked storage); the form works without it.
+function readStoredSubmission(): string | null {
+  try {
+    return window.sessionStorage.getItem(STORED_SUBMISSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSubmission(pending: PendingSubmission, fields: SubmissionFields): void {
+  try {
+    window.sessionStorage.setItem(
+      STORED_SUBMISSION_KEY,
+      JSON.stringify({ id: pending.id, channel: pending.channel, fields })
+    );
+  } catch {
+    // Best effort only.
+  }
+}
+
+function clearStoredSubmission(): void {
+  try {
+    window.sessionStorage.removeItem(STORED_SUBMISSION_KEY);
+  } catch {
+    // Best effort only.
+  }
 }

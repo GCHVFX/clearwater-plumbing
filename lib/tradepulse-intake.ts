@@ -20,6 +20,7 @@ export const IP_REQUEST_LIMIT = 5;
 export const IP_WINDOW_MS = 60 * 60 * 1000;
 
 export const INTAKE_NAME_MAX = 100;
+export const INTAKE_EMAIL_MAX = 254;
 export const INTAKE_ADDRESS_MAX = 200;
 export const INTAKE_SOURCE_SITE_MAX = 255;
 /**
@@ -34,6 +35,10 @@ export const MSG_TRY_AGAIN = 'We couldn\'t send your request. Please try again o
 export const MSG_TOO_MANY = 'Too many requests, please try again shortly.';
 export const MSG_REJECTED = 'We couldn\'t accept your request. Please call us directly.';
 export const MSG_REFRESH = 'Please refresh the page and try again.';
+export const MSG_OUTDATED_FORM =
+  'This page is out of date. Please refresh the page and send your request again, or call us directly.';
+export const MSG_UNCONFIRMED =
+  'We couldn\'t confirm your request was received. Please try again in a minute, or call us directly.';
 export const MSG_NO_PHOTOS =
   'Photo uploads aren\'t available on this form right now. Please remove the photos and send your request again.';
 
@@ -70,7 +75,7 @@ export function isIntakeEnabled(env: Readonly<Record<string, string | undefined>
   return intakeConfig(env) !== null;
 }
 
-export function isSubmissionId(value: string | null): value is string {
+export function isSubmissionId(value: unknown): value is string {
   return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
@@ -107,6 +112,9 @@ export function intakeFieldError(f: IntakeFields): string | null {
   }
   if (f.phoneDigits && !isIntakePhone(f.phoneDigits)) {
     return 'Please enter a valid Canadian or US phone number.';
+  }
+  if (f.email.trim().length > INTAKE_EMAIL_MAX) {
+    return `Please use an email address of ${INTAKE_EMAIL_MAX} characters or fewer.`;
   }
   if (f.email.trim() && !EMAIL_PATTERN.test(f.email.trim())) {
     return 'Please enter a valid email address.';
@@ -182,13 +190,63 @@ export function buildIntakePayload(input: IntakePayloadInput): Record<string, un
 
 export type IntakeAttempt =
   | { kind: 'response'; status: number; body: unknown }
-  | { kind: 'timeout' }
-  | { kind: 'network_error' };
+  /** The connection never opened, so TradePulse cannot have the request. */
+  | { kind: 'not_sent' }
+  /** The request may have reached TradePulse: a timeout, or a failure mid-request. */
+  | { kind: 'uncertain'; reason: 'timeout' | 'network_error' };
 
 export type IntakeOutcome =
   | { type: 'stored'; requestId: string; duplicate: boolean }
-  | { type: 'fallback'; reason: 'server_error' | 'unexpected_status' | 'timeout' | 'network_error' }
+  /** TradePulse definitely does not have it: the email fallback may send it. */
+  | { type: 'fallback'; reason: 'server_error' | 'not_sent' | 'redirect' }
+  /** TradePulse may have it: never switch to email, retry TradePulse instead. */
+  | { type: 'uncertain'; reason: string }
   | { type: 'rejected'; httpStatus: number; message: string; logReason: string };
+
+// Failures before any byte of the request left this server.
+const NOT_SENT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+function errorCodes(cause: unknown): string[] {
+  if (typeof cause !== 'object' || cause === null) return [];
+  const c = cause as { code?: unknown; errors?: unknown };
+  const codes: string[] = typeof c.code === 'string' ? [c.code] : [];
+  if (Array.isArray(c.errors)) {
+    for (const e of c.errors) {
+      const code = (e as { code?: unknown } | null)?.code;
+      if (typeof code === 'string') codes.push(code);
+    }
+  }
+  return codes;
+}
+
+/**
+ * What a failed fetch to TradePulse means. Only a failure to connect is
+ * certain not to have delivered the request; a timeout or any other failure
+ * may have come after TradePulse stored it.
+ */
+export function classifyFetchError(err: unknown): IntakeAttempt {
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return { kind: 'uncertain', reason: 'timeout' };
+  }
+  const codes = errorCodes(err instanceof Error ? (err as { cause?: unknown }).cause : undefined);
+  if (codes.length > 0 && codes.every((code) => NOT_SENT_CODES.has(code))) {
+    return { kind: 'not_sent' };
+  }
+  return { kind: 'uncertain', reason: 'network_error' };
+}
 
 function successBody(body: unknown, duplicate: boolean): string | null {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
@@ -202,22 +260,24 @@ function successBody(body: unknown, duplicate: boolean): string | null {
 /**
  * Maps one call to TradePulse to what the site does next.
  *
- * Only 5xx, a timeout, a network error or a status outside the contract may
- * fall back to email. Every 4xx is a rejection: TradePulse saw the request
- * and refused it, so emailing it anyway would bypass that decision. A 2xx with
- * a body that is not the contract is an error with retry, never a fallback:
- * TradePulse may already have stored it, and a retry with the same
- * submission_id is safe.
+ * Each submission is delivered through one channel. Only an answer that
+ * proves TradePulse does not have the request (a 5xx, a redirect, or a
+ * connection that never opened) may fall back to email. A timeout, a failure
+ * mid-request, a success status with a body outside the contract, or any
+ * other status may mean TradePulse stored it, so the homeowner retries with
+ * the same submission_id, which TradePulse deduplicates. Every 4xx is a
+ * rejection: TradePulse saw the request and refused it, so emailing it anyway
+ * would bypass that decision.
  */
 export function mapIntakeOutcome(attempt: IntakeAttempt): IntakeOutcome {
-  if (attempt.kind === 'timeout') return { type: 'fallback', reason: 'timeout' };
-  if (attempt.kind === 'network_error') return { type: 'fallback', reason: 'network_error' };
+  if (attempt.kind === 'not_sent') return { type: 'fallback', reason: 'not_sent' };
+  if (attempt.kind === 'uncertain') return { type: 'uncertain', reason: attempt.reason };
 
   const { status, body } = attempt;
   if (status === 201 || status === 200) {
     const requestId = successBody(body, status === 200);
     if (requestId) return { type: 'stored', requestId, duplicate: status === 200 };
-    return { type: 'rejected', httpStatus: 502, message: MSG_TRY_AGAIN, logReason: 'invalid_success_body' };
+    return { type: 'uncertain', reason: 'invalid_success_body' };
   }
   if (status === 400) {
     return { type: 'rejected', httpStatus: 400, message: MSG_CHECK_DETAILS, logReason: 'invalid' };
@@ -232,7 +292,9 @@ export function mapIntakeOutcome(attempt: IntakeAttempt): IntakeOutcome {
     return { type: 'rejected', httpStatus: 502, message: MSG_REJECTED, logReason: `status_${status}` };
   }
   if (status >= 500 && status <= 599) return { type: 'fallback', reason: 'server_error' };
-  return { type: 'fallback', reason: 'unexpected_status' };
+  // redirect: 'manual' stops at a redirect, so the intake handler never ran.
+  if (status >= 300 && status <= 399) return { type: 'fallback', reason: 'redirect' };
+  return { type: 'uncertain', reason: `status_${status}` };
 }
 
 /**
@@ -279,5 +341,109 @@ export function createIpLimiter(limit: number, windowMs: number, maxKeys = 5000)
     }
     seen.set(key, [now]);
     return true;
+  };
+}
+
+// One submission, one channel, one payload.
+
+/** The channel a submission is held to once an attempt may have delivered it. */
+export type IntakeChannel = 'tradepulse' | 'email';
+
+export function parseChannel(value: unknown): IntakeChannel | null {
+  return value === 'tradepulse' || value === 'email' ? value : null;
+}
+
+export interface SubmissionFields {
+  name: string;
+  phoneDigits: string;
+  email: string;
+  address: string;
+  serviceType: string;
+  location: string;
+  urgency: string;
+  description: string;
+}
+
+export interface PendingSubmission {
+  id: string;
+  fingerprint: string;
+  channel: IntakeChannel | null;
+}
+
+/** The fields exactly as the server will send them, so equal fingerprints mean equal deliveries. */
+export function submissionFingerprint(f: SubmissionFields): string {
+  return JSON.stringify([
+    f.name.trim(),
+    f.phoneDigits,
+    f.email.trim(),
+    f.address.trim(),
+    f.serviceType,
+    f.location,
+    f.urgency,
+    f.description.trim(),
+  ]);
+}
+
+/**
+ * The submission to send. A retry of the same details keeps its id and
+ * channel, so neither TradePulse nor the email can deliver it twice. Changed
+ * details are a new submission with a new id: reusing the old id would make
+ * TradePulse return the original and silently drop the correction.
+ */
+export function submissionFor(
+  pending: PendingSubmission | null,
+  fingerprint: string,
+  newId: () => string
+): PendingSubmission {
+  if (pending && pending.fingerprint === fingerprint) return pending;
+  return { id: newId(), fingerprint, channel: null };
+}
+
+/** A version 4 UUID, without needing crypto.randomUUID. */
+export function newSubmissionId(): string {
+  const c = globalThis.crypto;
+  if (typeof c.randomUUID === 'function') return c.randomUUID();
+  const b = new Uint8Array(16);
+  c.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** sessionStorage key for an unconfirmed submission, kept so a reload does not lose it. */
+export const STORED_SUBMISSION_KEY = 'clearwater-quote-pending';
+
+export interface StoredSubmission {
+  id: string;
+  channel: IntakeChannel | null;
+  fields: SubmissionFields;
+}
+
+const STORED_FIELD_MAX = 5000;
+
+/** Reads a stored submission back, or null for anything malformed. */
+export function parseStoredSubmission(raw: string | null): StoredSubmission | null {
+  if (!raw) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as { id?: unknown; channel?: unknown; fields?: unknown };
+  if (!isSubmissionId(v.id)) return null;
+  if (v.channel !== null && parseChannel(v.channel) === null) return null;
+  if (typeof v.fields !== 'object' || v.fields === null) return null;
+  const f = v.fields as Record<string, unknown>;
+  const keys = ['name', 'phoneDigits', 'email', 'address', 'serviceType', 'location', 'urgency', 'description'];
+  for (const key of keys) {
+    if (typeof f[key] !== 'string' || (f[key] as string).length > STORED_FIELD_MAX) return null;
+  }
+  return {
+    id: v.id.toLowerCase(),
+    channel: parseChannel(v.channel),
+    fields: Object.fromEntries(keys.map((k) => [k, f[k]])) as unknown as SubmissionFields,
   };
 }

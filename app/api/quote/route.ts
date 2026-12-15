@@ -1,9 +1,36 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'crypto';
+import { isIP } from 'net';
 import { SERVICE_TYPES, LOCATIONS, URGENCY_LEVELS } from '@/types/quote';
+import {
+  INTAKE_TIMEOUT_MS,
+  IP_SUBMISSION_LIMIT,
+  IP_WINDOW_MS,
+  MSG_REFRESH,
+  MSG_TOO_MANY,
+  buildIntakePayload,
+  createSubmissionLimiter,
+  homeownerIpFrom,
+  intakeConfig,
+  intakeDetail,
+  intakeFieldError,
+  intakePhotoError,
+  isFilledTooFast,
+  isSubmissionId,
+  mapIntakeOutcome,
+  type IntakeAttempt,
+  type IntakeConfig,
+} from '@/lib/tradepulse-intake';
 
 // Quote submissions are emailed to the business via Resend.
-// This site must never hold a TradePulse or Supabase credential.
+//
+// On a Vercel preview deployment with TRADEPULSE_INTAKE_URL and
+// TRADEPULSE_INTAKE_KEY set, they go to TradePulse's intake endpoint instead,
+// with this email as the fallback when TradePulse is unavailable
+// (lib/tradepulse-intake.ts). Production stays email-only.
+//
+// This site may hold only the scoped TradePulse intake credential, and only
+// server-side. It must never hold a Supabase credential or any service key.
 
 const MAX_PHOTOS = 5;
 // Vercel Functions reject request bodies over 4.5 MB (413, before this code
@@ -16,6 +43,10 @@ const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 const RESEND_TIMEOUT_MS = 15000;
 
 const GENERIC_ERROR = 'Something went wrong. Please try again or call us directly.';
+const SEND_ERROR = 'We couldn\'t send your request. Please try again or call us directly.';
+
+// Intake path only. Per server instance; see createSubmissionLimiter.
+const allowSubmission = createSubmissionLimiter(IP_SUBMISSION_LIMIT, IP_WINDOW_MS);
 
 export async function POST(request: NextRequest) {
   try {
@@ -29,8 +60,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const intake = intakeConfig(process.env);
+
+    // A tripped honeypot, or on the intake path a form filled faster than a
+    // person can, gets the normal success response and nothing is sent.
     const honeypot = formData.get('honeypot') as string | null;
-    if (honeypot) {
+    const tooFast = intake !== null && isFilledTooFast(formData.get('fillMs') as string | null);
+    if (honeypot || tooFast) {
       return NextResponse.json({
         success: true,
         message: 'Quote request received.',
@@ -85,6 +121,21 @@ export async function POST(request: NextRequest) {
 
     const validPhotos = photos.filter((f) => f.size > 0);
 
+    if (intake) {
+      return await submitToTradePulse(request, intake, {
+        submissionId: formData.get('submissionId') as string | null,
+        name: name.trim(),
+        phoneDigits,
+        email: hasValidEmail ? emailTrimmed : '',
+        address: address?.trim() || '',
+        serviceType,
+        location,
+        urgency,
+        description: description.trim(),
+        photoCount: validPhotos.length,
+      });
+    }
+
     if (validPhotos.length > MAX_PHOTOS) {
       return NextResponse.json(
         { error: `Maximum ${MAX_PHOTOS} photos allowed` },
@@ -115,16 +166,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const apiKey = process.env.RESEND_API_KEY;
-    const notifyEmail = process.env.QUOTE_NOTIFY_EMAIL;
-    const fromEmail = process.env.QUOTE_FROM_EMAIL;
-    if (!apiKey || !notifyEmail || !fromEmail) {
-      const missing = [
-        !apiKey && 'RESEND_API_KEY',
-        !notifyEmail && 'QUOTE_NOTIFY_EMAIL',
-        !fromEmail && 'QUOTE_FROM_EMAIL',
-      ].filter(Boolean).join(', ');
-      console.error(`[quote] Email not configured. Missing env: ${missing}`);
+    const emailConfig = resendConfig();
+    if (!emailConfig) {
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
     }
 
@@ -150,57 +193,8 @@ export async function POST(request: NextRequest) {
       }))
     );
 
-    const payload: Record<string, unknown> = {
-      from: fromEmail,
-      to: [notifyEmail],
-      subject: buildSubject(fields),
-      text: buildText(fields),
-      html: buildHtml(fields),
-    };
-    // Customer address goes in Reply-To only, never From. Skip it if it holds
-    // characters that could be read as a list or display name.
-    if (fields.email && /^[^\s@,;<>"()]+@[^\s@,;<>"()]+\.[^\s@,;<>"()]+$/.test(fields.email)) {
-      payload.reply_to = [fields.email];
-    }
-    if (attachments.length > 0) {
-      payload.attachments = attachments;
-    }
-
-    let resendResponse: Response;
-    try {
-      resendResponse = await fetch(RESEND_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
-      });
-    } catch (err) {
-      const reason = err instanceof Error ? err.name : 'Unknown';
-      console.error(`[quote] Resend request failed: ${reason} (requestId ${requestId})`);
-      return NextResponse.json(
-        { error: 'We couldn\'t send your request. Please try again or call us directly.' },
-        { status: 500 }
-      );
-    }
-
-    const resendBody = (await resendResponse.json().catch(() => null)) as
-      | { id?: string; name?: string }
-      | null;
-
-    // Success only when Resend accepted the email and returned its id.
-    if (!resendResponse.ok || !resendBody?.id) {
-      // Log status and error type only: Resend messages can echo addresses.
-      console.error(
-        `[quote] Resend rejected email: status ${resendResponse.status}, ` +
-        `type ${resendBody?.name ?? 'unknown'} (requestId ${requestId})`
-      );
-      return NextResponse.json(
-        { error: 'We couldn\'t send your request. Please try again or call us directly.' },
-        { status: 500 }
-      );
+    if (!(await sendQuoteEmail(emailConfig, fields, attachments))) {
+      return NextResponse.json({ error: SEND_ERROR }, { status: 500 });
     }
 
     console.log(
@@ -230,6 +224,239 @@ interface QuoteFields {
   description: string;
   photoCount: number;
   requestId: string;
+  /** Intake fallback only: says why this came by email. */
+  fallbackNote?: string;
+}
+
+interface ResendConfig {
+  apiKey: string;
+  notifyEmail: string;
+  fromEmail: string;
+}
+
+function resendConfig(): ResendConfig | null {
+  const apiKey = process.env.RESEND_API_KEY;
+  const notifyEmail = process.env.QUOTE_NOTIFY_EMAIL;
+  const fromEmail = process.env.QUOTE_FROM_EMAIL;
+  if (!apiKey || !notifyEmail || !fromEmail) {
+    const missing = [
+      !apiKey && 'RESEND_API_KEY',
+      !notifyEmail && 'QUOTE_NOTIFY_EMAIL',
+      !fromEmail && 'QUOTE_FROM_EMAIL',
+    ].filter(Boolean).join(', ');
+    console.error(`[quote] Email not configured. Missing env: ${missing}`);
+    return null;
+  }
+  return { apiKey, notifyEmail, fromEmail };
+}
+
+/** True only when Resend accepted the email and returned its id. */
+async function sendQuoteEmail(
+  config: ResendConfig,
+  fields: QuoteFields,
+  attachments: Array<{ filename: string; content: string }>,
+  idempotencyKey?: string
+): Promise<boolean> {
+  const { requestId } = fields;
+  const payload: Record<string, unknown> = {
+    from: config.fromEmail,
+    to: [config.notifyEmail],
+    subject: buildSubject(fields),
+    text: buildText(fields),
+    html: buildHtml(fields),
+  };
+  // Customer address goes in Reply-To only, never From. Skip it if it holds
+  // characters that could be read as a list or display name.
+  if (fields.email && /^[^\s@,;<>"()]+@[^\s@,;<>"()]+\.[^\s@,;<>"()]+$/.test(fields.email)) {
+    payload.reply_to = [fields.email];
+  }
+  if (attachments.length > 0) {
+    payload.attachments = attachments;
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${config.apiKey}`,
+    'Content-Type': 'application/json',
+  };
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+
+  let resendResponse: Response;
+  try {
+    resendResponse = await fetch(RESEND_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.name : 'Unknown';
+    console.error(`[quote] Resend request failed: ${reason} (requestId ${requestId})`);
+    return false;
+  }
+
+  const resendBody = (await resendResponse.json().catch(() => null)) as
+    | { id?: string; name?: string }
+    | null;
+
+  if (!resendResponse.ok || !resendBody?.id) {
+    // Log status and error type only: Resend messages can echo addresses.
+    console.error(
+      `[quote] Resend rejected email: status ${resendResponse.status}, ` +
+      `type ${resendBody?.name ?? 'unknown'} (requestId ${requestId})`
+    );
+    return false;
+  }
+  return true;
+}
+
+interface IntakeSubmission {
+  submissionId: string | null;
+  name: string;
+  phoneDigits: string;
+  email: string;
+  address: string;
+  serviceType: string | null;
+  location: string | null;
+  urgency: string | null;
+  description: string;
+  photoCount: number;
+}
+
+function intakeSuccess(submissionId: string) {
+  return NextResponse.json({
+    success: true,
+    message: 'Quote request received. We will contact you within 2 hours.',
+    requestId: submissionId,
+    photosReceived: 0,
+  });
+}
+
+/**
+ * Preview only (lib/tradepulse-intake.ts). Logs carry the submission id,
+ * status and reason only: never customer fields or the credential.
+ */
+async function submitToTradePulse(
+  request: NextRequest,
+  config: IntakeConfig,
+  s: IntakeSubmission
+): Promise<NextResponse> {
+  if (!isSubmissionId(s.submissionId)) {
+    return NextResponse.json({ error: MSG_REFRESH }, { status: 400 });
+  }
+  const submissionId = s.submissionId.toLowerCase();
+
+  const photoError = intakePhotoError(s.photoCount);
+  if (photoError) {
+    return NextResponse.json({ error: photoError }, { status: 400 });
+  }
+  const fieldError = intakeFieldError(s);
+  if (fieldError) {
+    return NextResponse.json({ error: fieldError }, { status: 400 });
+  }
+
+  const homeownerIp = homeownerIpFrom(
+    request.headers,
+    (value) => isIP(value) !== 0 && !value.includes('%')
+  );
+  if (!allowSubmission(homeownerIp ?? 'unknown', submissionId, Date.now())) {
+    console.warn(`[quote] Rate limited by IP (submission ${submissionId})`);
+    return NextResponse.json({ error: MSG_TOO_MANY }, { status: 429 });
+  }
+
+  const details = [
+    ...intakeDetail('Service', SERVICE_TYPES, s.serviceType),
+    ...intakeDetail('Location', LOCATIONS, s.location),
+    ...intakeDetail('Urgency', URGENCY_LEVELS, s.urgency),
+  ];
+  const payload = buildIntakePayload({
+    submissionId,
+    name: s.name,
+    phoneDigits: s.phoneDigits,
+    email: s.email,
+    address: s.address,
+    description: s.description,
+    sourceSite: request.nextUrl.host,
+    homeownerIp,
+    details,
+  });
+
+  let attempt: IntakeAttempt;
+  try {
+    const response = await fetch(config.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      // Never follow a redirect: it would send the credential to another host.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(INTAKE_TIMEOUT_MS),
+    });
+    const isSuccessStatus = response.status === 200 || response.status === 201;
+    const body = isSuccessStatus ? await response.json().catch(() => null) : null;
+    attempt = { kind: 'response', status: response.status, body };
+  } catch (err) {
+    attempt = err instanceof Error && err.name === 'TimeoutError'
+      ? { kind: 'timeout' }
+      : { kind: 'network_error' };
+  }
+
+  const outcome = mapIntakeOutcome(attempt);
+
+  if (outcome.type === 'stored') {
+    console.log(
+      `[quote] Stored in TradePulse: submission ${submissionId}, duplicate ${outcome.duplicate}`
+    );
+    return intakeSuccess(submissionId);
+  }
+
+  if (outcome.type === 'rejected') {
+    if (outcome.logReason === 'unauthorized') {
+      console.error(
+        `[quote] TradePulse refused the intake credential (401). Check TRADEPULSE_INTAKE_KEY ` +
+        `in Vercel Preview (submission ${submissionId})`
+      );
+    } else {
+      console.error(`[quote] TradePulse rejected: ${outcome.logReason} (submission ${submissionId})`);
+    }
+    return NextResponse.json({ error: outcome.message }, { status: outcome.httpStatus });
+  }
+
+  // TradePulse unavailable: email the contractor instead. A timeout can come
+  // after TradePulse stored the request, so the email carries the same
+  // submission id, and the idempotency key stops a retry from sending twice.
+  console.warn(`[quote] TradePulse unavailable: ${outcome.reason} (submission ${submissionId})`);
+  const emailConfig = resendConfig();
+  if (!emailConfig) {
+    return NextResponse.json({ error: SEND_ERROR }, { status: 500 });
+  }
+  const fields: QuoteFields = {
+    name: s.name,
+    phone: s.phoneDigits,
+    email: s.email,
+    address: s.address,
+    serviceType: labelFor(SERVICE_TYPES, s.serviceType),
+    location: labelFor(LOCATIONS, s.location),
+    urgency: labelFor(URGENCY_LEVELS, s.urgency),
+    description: s.description,
+    photoCount: 0,
+    requestId: submissionId,
+    fallbackNote:
+      'Sent by email because TradePulse could not be reached. If a request with this ' +
+      'submission ID also appears in TradePulse, it is the same request.',
+  };
+  const sent = await sendQuoteEmail(
+    emailConfig,
+    fields,
+    [],
+    `clearwater-quote-fallback/${submissionId}`
+  );
+  if (!sent) {
+    return NextResponse.json({ error: SEND_ERROR }, { status: 500 });
+  }
+  console.log(`[quote] Fallback email sent (submission ${submissionId})`);
+  return intakeSuccess(submissionId);
 }
 
 function toMb(bytes: number): number {
@@ -281,6 +508,7 @@ function buildText(f: QuoteFields): string {
     '',
     'Description:',
     f.description,
+    ...(f.fallbackNote ? ['', f.fallbackNote] : []),
   ].join('\n');
 }
 
@@ -320,6 +548,9 @@ function buildHtml(f: QuoteFields): string {
     row('Photos', `${f.photoCount} attached`),
     '<hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;">',
     row('Description', `<span style="white-space:pre-wrap;">${escapeHtml(f.description)}</span>`),
+    ...(f.fallbackNote
+      ? [`<p style="margin:16px 0 0;font-size:14px;color:#1e293b;">${escapeHtml(f.fallbackNote)}</p>`]
+      : []),
     `<p style="margin:24px 0 0;font-size:12px;color:#94a3b8;">Request ID: ${f.requestId}</p>`,
     '</div>',
   ].join('\n');

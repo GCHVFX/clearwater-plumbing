@@ -5,6 +5,12 @@ import { useSearchParams } from 'next/navigation';
 import type { QuoteRequest } from '@/types/quote';
 import { SERVICE_TYPES, LOCATIONS, URGENCY_LEVELS } from '@/types/quote';
 import { compressImage } from '@/lib/compress-image';
+import {
+  INTAKE_ADDRESS_MAX,
+  INTAKE_DESCRIPTION_MAX,
+  INTAKE_NAME_MAX,
+  intakeFieldError,
+} from '@/lib/tradepulse-intake';
 import Icon from '@/components/Icon';
 
 const TOTAL_STEPS = 6;
@@ -34,7 +40,10 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function GuidedQuoteFlow() {
+// intakeMode is true only on a Vercel preview with the TradePulse intake
+// configured (decided server-side in app/contact/page.tsx). When false, the
+// form behaves exactly as it always has.
+export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: boolean }) {
   const searchParams = useSearchParams();
   const preselected = searchParams.get('service') || '';
   const hasPreselection = SERVICE_TYPES.some((s) => s.id === preselected);
@@ -59,6 +68,14 @@ export default function GuidedQuoteFlow() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
+  // Intake mode: one id per inquiry, kept across retries so TradePulse stores
+  // it once; replaced only after a successful submission.
+  const submissionIdRef = useRef<string | null>(null);
+  const startedAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    startedAtRef.current = Date.now();
+  }, []);
 
   useEffect(() => {
     if (error && errorRef.current) {
@@ -72,11 +89,19 @@ export default function GuidedQuoteFlow() {
     if (step === 2 && !location) { setError('Please select a location.'); return; }
     if (step === 3 && !urgency) { setError('Please select urgency.'); return; }
     if (step === 5 && description.trim().length < 10) { setError('Please describe the problem in at least 10 characters.'); return; }
+    if (step === 5 && intakeMode && description.trim().length > INTAKE_DESCRIPTION_MAX) {
+      setError(`Please shorten the description to ${INTAKE_DESCRIPTION_MAX} characters or fewer.`);
+      return;
+    }
     if (step === 6) {
       if (!name.trim()) { setError('Please enter your name.'); return; }
       if (!phoneDigits(phone) && !email.trim()) { setError('Please enter a phone number or email so we can contact you.'); return; }
       if (phoneDigits(phone) && phoneDigits(phone).length < 10) { setError('Please enter a 10-digit phone number.'); return; }
       if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setError('Please enter a valid email address.'); return; }
+      if (intakeMode) {
+        const intakeError = intakeFieldError({ name, phoneDigits: phoneDigits(phone), email, address, description });
+        if (intakeError) { setError(intakeError); return; }
+      }
       handleSubmit();
       return;
     }
@@ -123,6 +148,12 @@ export default function GuidedQuoteFlow() {
       formData.append('urgency', request.urgency);
       formData.append('description', request.description);
       formData.append('honeypot', honeypot);
+      if (intakeMode) {
+        if (!submissionIdRef.current) submissionIdRef.current = crypto.randomUUID();
+        formData.append('submissionId', submissionIdRef.current);
+        const startedAt = startedAtRef.current;
+        formData.append('fillMs', startedAt === null ? '' : String(Date.now() - startedAt));
+      }
       for (const photo of request.photos) {
         formData.append('photos', photo);
       }
@@ -133,9 +164,19 @@ export default function GuidedQuoteFlow() {
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
+        if (intakeMode && response.status === 400) {
+          // Stay on the form with everything the homeowner typed, so they can
+          // go back and fix it. Same submission id on the next try.
+          setError(body?.error || 'Please check your details and try again.');
+          setUploadStatus('');
+          setSubmitting(false);
+          return;
+        }
         throw new Error(body?.error || 'Failed to submit');
       }
       setSubmitted(true);
+      // A genuinely new inquiry after this one gets a fresh id.
+      if (intakeMode) submissionIdRef.current = null;
     } catch (err) {
       setSubmitFailed(true);
       setError(err instanceof Error ? err.message : 'Failed to submit your request. Please try again or give us a call.');
@@ -550,11 +591,17 @@ export default function GuidedQuoteFlow() {
             <h3 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#1B3A5C', marginBottom: '0.375rem' }}>
               Upload Photos
             </h3>
+            {intakeMode ? (
+              <p style={{ fontSize: '14px', color: '#64748b', marginBottom: '1.25rem' }}>
+                Photo uploads aren&apos;t available on this form yet. Describe the problem in the next step instead.
+              </p>
+            ) : (
             <p style={{ fontSize: '14px', color: '#64748b', marginBottom: '1.25rem' }}>
               Photos help us provide a more accurate estimate. Up to {MAX_PHOTOS} photos. Optional.
             </p>
+            )}
 
-            {photos.length < MAX_PHOTOS && (
+            {!intakeMode && photos.length < MAX_PHOTOS && (
               <>
                 {/* Desktop: drag-drop zone */}
                 <div
@@ -742,6 +789,7 @@ export default function GuidedQuoteFlow() {
               id="quote-description"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+              maxLength={intakeMode ? INTAKE_DESCRIPTION_MAX : undefined}
               rows={5}
               className="gqf-input"
               style={{ ...inputStyle, resize: 'none' }}
@@ -770,6 +818,7 @@ export default function GuidedQuoteFlow() {
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
+                  maxLength={intakeMode ? INTAKE_NAME_MAX : undefined}
                   className="gqf-input"
                   style={inputStyle}
                   placeholder="John Smith"
@@ -820,6 +869,7 @@ export default function GuidedQuoteFlow() {
                   type="text"
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
+                  maxLength={intakeMode ? INTAKE_ADDRESS_MAX : undefined}
                   className="gqf-input"
                   style={inputStyle}
                   placeholder="123 Main Street, Vancouver BC"

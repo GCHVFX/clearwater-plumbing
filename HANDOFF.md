@@ -208,7 +208,8 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
 `details`) merged as `034602a` and is live on tradepulse-estimates.com.
 
 ### State
-- Branch `feat/tradepulse-intake`, code commit `4b1bd3b`. PR open, not merged, not deployed.
+- Branch `feat/tradepulse-intake`, PR GCHVFX/clearwater-plumbing#1. Code commits `4b1bd3b` and the
+  limiter fix after it. PR open, not merged, not deployed.
 - Production is unchanged and stays email-only: the TradePulse path runs only when
   `VERCEL_ENV === "preview"` AND `TRADEPULSE_INTAKE_URL` (https) AND `TRADEPULSE_INTAKE_KEY` are set,
   server-side (never `NEXT_PUBLIC`). The gate is `intakeConfig()` in `lib/tradepulse-intake.ts`.
@@ -217,7 +218,7 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
 - `lib/tradepulse-intake.ts` (pure, no imports): gate, outcome mapping, field limits matching
   TradePulse's contract, in-memory per-IP limiter, payload builder with `details`.
 - `app/api/quote/route.ts`: intake path only: honeypot or fill time under 3 s fakes success; field
-  checks; photos refused with a message; 5 new submissions per homeowner IP per hour; POST with 8 s
+  checks; photos refused with a message; 5 requests per homeowner IP per hour; POST with 8 s
   timeout and `redirect: 'manual'`. Outcomes: 200/201 with a valid body is success; 400 "check your
   details"; 401 generic retry, logged; 429 "Too many requests"; other 4xx rejected; 2xx with a bad
   body is a retry error. Only 5xx, timeout, network error or an out-of-contract status falls back to
@@ -233,23 +234,31 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
 - `npm test` runs `node --test tests/tradepulse-intake.test.mjs` (no test framework in this repo).
 
 ### Decisions
-- Per-IP limit: in-memory, per server instance, best effort (Greg, 2026-12-14). A retry of an
-  already counted submission id is always allowed. TradePulse also limits 5 per homeowner IP per hour.
+- Per-IP limit (Greg, 2026-12-14, option B): bounded in-memory limiter, 5 requests per homeowner IP
+  per hour, every request counted (retries included), applied before the TradePulse call and the
+  fallback email, intake preview path only. No new dependencies, tables or paid services.
+- It is best effort and per instance: not shared across instances, lost when an instance recycles.
+  It is NOT a reliable distributed production rate limiter. **Reassess production-grade rate
+  limiting before Clearwater's live integration is enabled.** TradePulse separately limits 5 new
+  requests per homeowner IP per business per hour.
 
 ### Verification actually run
-- `npx tsc --noEmit`: exit 0. `npm test`: 23 passed. `npm run build`: clean, 7 routes.
+- `npx tsc --noEmit`: exit 0. `npm test`: 23 passed (also after the limiter fix). `npm run build`:
+  clean, 7 routes.
 - `git diff --check`: clean.
 - Local dev in intake mode (fake key, unreachable https URL, Resend vars blanked so nothing could be
   sent): honeypot, missing and too-fast fill time gave fake 200; missing submission id, a photo, a
   1xx area code and a 101-character name gave 400 with their messages; valid gave network error,
-  fallback, then 500 retry because email was unset; the sixth new submission from one IP gave 429
-  and a retry of a counted id was not limited; the browser showed the photo notice and the 429
-  retry screen, and Try Again reused the same submission id.
+  fallback, then 500 retry because email was unset; the sixth new submission from one IP gave 429;
+  the browser showed the photo notice and the 429 retry screen, and Try Again reused the same
+  submission id. (That local run used the first limiter, which exempted retries of a counted id;
+  the limiter now counts every request, covered by `npm test`, not re-run locally.)
 - Local production build rendered `intakeMode: false` on /contact.
 - Not run: anything against real TradePulse or Resend, and any Vercel preview deployment.
 
 ### Risks
-- The IP limit resets when an instance recycles and is not shared across instances.
+- The IP limit resets when an instance recycles and is not shared across instances. Not fit for
+  the live site as is (see Decisions).
 - The fallback email needs `RESEND_API_KEY`, `QUOTE_NOTIFY_EMAIL` and `QUOTE_FROM_EMAIL` in the
   Preview environment too (HANDOFF above lists them as Production).
 - Field limits mirror TradePulse's contract by hand; change both together.

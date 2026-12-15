@@ -220,15 +220,24 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
 - `app/api/quote/route.ts`: intake path only: honeypot or fill time under 3 s fakes success; field
   checks; photos refused with a message; 5 requests per homeowner IP per hour; POST with 8 s
   timeout and `redirect: 'manual'`. Outcomes: 200/201 with a valid body is success; 400 "check your
-  details"; 401 generic retry, logged; 429 "Too many requests"; other 4xx rejected; 2xx with a bad
-  body is a retry error. Only 5xx, timeout, network error or an out-of-contract status falls back to
-  the Resend email (same submission id, `Idempotency-Key: clearwater-quote-fallback/<id>`). No 4xx
-  ever falls back. The email-only path is the same code, moved into `resendConfig()` /
-  `sendQuoteEmail()`.
-- `components/GuidedQuoteFlow.tsx`: `intakeMode` prop (default false). In intake mode: one
-  `submissionId` per inquiry kept across retries and replaced after success, `fillMs` sent, photo
-  upload hidden, length caps (name 100, address 200, description 1900), a 400 keeps the homeowner
-  on the form with their input. `app/contact/page.tsx` passes only the boolean.
+  details"; 401 generic retry, logged; 429 "Too many requests"; other 4xx rejected. One submission,
+  one channel (Codex round 1): only proof TradePulse does not have it (5xx, a 3xx, or a connection
+  that never opened) falls back to the Resend email (same submission id,
+  `Idempotency-Key: clearwater-quote-fallback/<id>`). A timeout, mid-request failure, 2xx with a
+  bad body or other status is "unconfirmed" (503, `channel: "tradepulse"`): retries go to TradePulse
+  only, which deduplicates. Once the email was attempted the response says `channel: "email"` and
+  retries go to Resend only. No 4xx ever falls back. A form with no submission id (loaded before
+  the intake was switched on) gets a visible 409 "page is out of date", never the fake success.
+  The email-only path is the same code, moved into `resendConfig()` / `sendQuoteEmail()`.
+- `components/GuidedQuoteFlow.tsx`: `intakeMode` prop (default false). In every mode it sends a
+  `submissionId` tied to the exact details (same details reuse the id and channel, changed details
+  get a new id, success clears it), `fillMs`, and the held channel; the email-only route ignores
+  them. Intake mode only: an unconfirmed submission is kept in sessionStorage
+  (`clearwater-quote-pending`) and restored at the contact step after a reload; photo upload
+  hidden; length caps (name 100, email 254, address 200, description 1900); a 400 keeps the
+  homeowner on the form. `app/contact/page.tsx` passes only the boolean.
+- `lib/phone-input.ts`: the phone formatter, which now keeps all ten digits of a pasted or
+  autofilled +1 number (this also fixes the production form, which used to drop the last digit).
 - Route comment reworded: the site may hold only the scoped intake credential, server-side, never a
   Supabase credential or service key.
 - `npm test` runs `node --test tests/tradepulse-intake.test.mjs` (no test framework in this repo).
@@ -241,6 +250,12 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   It is NOT a reliable distributed production rate limiter. **Reassess production-grade rate
   limiting before Clearwater's live integration is enabled.** TradePulse separately limits 5 new
   requests per homeowner IP per business per hour.
+- Delivery channel (Codex round 1, changes the slice 1b spec): a TradePulse timeout no longer falls
+  back to email, because TradePulse may already have stored it. Trade-off: if TradePulse hangs
+  rather than failing fast, homeowners see "couldn't confirm, try again or call us" instead of an
+  email fallback. Greg may overrule.
+- The channel comes back from the browser, so a homeowner (or bot) could ask for the email channel
+  directly. It still passes the honeypot, fill time and per-IP limit, like production's form.
 
 ### Verification actually run
 - `npx tsc --noEmit`: exit 0. `npm test`: 23 passed (also after the limiter fix). `npm run build`:
@@ -254,7 +269,15 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   submission id. (That local run used the first limiter, which exempted retries of a counted id;
   the limiter now counts every request, covered by `npm test`, not re-run locally.)
 - Local production build rendered `intakeMode: false` on /contact.
-- Not run: anything against real TradePulse or Resend, and any Vercel preview deployment.
+- Codex round 1 fixes (Codex reviewed `7950f18` in the Codex app, not on GitHub): `npx tsc
+  --noEmit` exit 0; `npm test` 31 passed; `npm run build` clean with `intakeMode: false`;
+  `git diff --check` clean. Local dev against an HTTPS mock of TradePulse (self-signed, Resend vars
+  blank): no submission id gave 409; stored-then-hung gave 503 `channel: tradepulse` after 8 s and
+  the held retry got the duplicate success with no email; 503 gave fallback; held-to-TradePulse
+  plus 503 gave 503 with no email; held-to-email skipped TradePulse; 400 did not fall back; too
+  fast with an id gave fake 200. Browser: `+1 604 555 0123` became `(604) 555-0123`; after the
+  unconfirmed error a reload restored the draft at the contact step with the same id; an edited
+  name got a new id; Try Again succeeded and cleared the stored draft.
 
 ### Risks
 - The IP limit resets when an instance recycles and is not shared across instances. Not fit for
@@ -269,4 +292,6 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   the preview, then run the manual test plan in the PR.
 
 ### Next action
-- Codex review of the PR, then Greg's credential and Preview env setup and the manual test plan.
+- Greg: re-review if wanted (Codex for GitHub is not enabled on this repo; `@codex review` got no
+  response), confirm the timeout trade-off, then the credential and Preview env setup and the
+  manual test plan.

@@ -199,3 +199,65 @@ review (GPT-6.2, Effort Unknown, Session type Review). The user lifted the do-no
 - Proposed (not committed) CLAUDE.md wording for the quote route line: "app/api/quote/route.ts:
   edit only with explicit user approval. It emails submissions via Resend and must never hold
   a TradePulse or Supabase credential."
+
+
+## TradePulse intake on preview: PR open, NOT merged (2026-12-14 18:16 PT, Claude Opus 5.5)
+
+**Supersedes** "TradePulse reconnection ... Unchanged by this task" above. Simple Mode slice 1b part 2.
+Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePulse part 1 (intake
+`details`) merged as `034602a` and is live on tradepulse-estimates.com.
+
+### State
+- Branch `feat/tradepulse-intake`, code commit `4b1bd3b`. PR open, not merged, not deployed.
+- Production is unchanged and stays email-only: the TradePulse path runs only when
+  `VERCEL_ENV === "preview"` AND `TRADEPULSE_INTAKE_URL` (https) AND `TRADEPULSE_INTAKE_KEY` are set,
+  server-side (never `NEXT_PUBLIC`). The gate is `intakeConfig()` in `lib/tradepulse-intake.ts`.
+
+### What changed
+- `lib/tradepulse-intake.ts` (pure, no imports): gate, outcome mapping, field limits matching
+  TradePulse's contract, in-memory per-IP limiter, payload builder with `details`.
+- `app/api/quote/route.ts`: intake path only: honeypot or fill time under 3 s fakes success; field
+  checks; photos refused with a message; 5 new submissions per homeowner IP per hour; POST with 8 s
+  timeout and `redirect: 'manual'`. Outcomes: 200/201 with a valid body is success; 400 "check your
+  details"; 401 generic retry, logged; 429 "Too many requests"; other 4xx rejected; 2xx with a bad
+  body is a retry error. Only 5xx, timeout, network error or an out-of-contract status falls back to
+  the Resend email (same submission id, `Idempotency-Key: clearwater-quote-fallback/<id>`). No 4xx
+  ever falls back. The email-only path is the same code, moved into `resendConfig()` /
+  `sendQuoteEmail()`.
+- `components/GuidedQuoteFlow.tsx`: `intakeMode` prop (default false). In intake mode: one
+  `submissionId` per inquiry kept across retries and replaced after success, `fillMs` sent, photo
+  upload hidden, length caps (name 100, address 200, description 1900), a 400 keeps the homeowner
+  on the form with their input. `app/contact/page.tsx` passes only the boolean.
+- Route comment reworded: the site may hold only the scoped intake credential, server-side, never a
+  Supabase credential or service key.
+- `npm test` runs `node --test tests/tradepulse-intake.test.mjs` (no test framework in this repo).
+
+### Decisions
+- Per-IP limit: in-memory, per server instance, best effort (Greg, 2026-12-14). A retry of an
+  already counted submission id is always allowed. TradePulse also limits 5 per homeowner IP per hour.
+
+### Verification actually run
+- `npx tsc --noEmit`: exit 0. `npm test`: 23 passed. `npm run build`: clean, 7 routes.
+- `git diff --check`: clean.
+- Local dev in intake mode (fake key, unreachable https URL, Resend vars blanked so nothing could be
+  sent): honeypot, missing and too-fast fill time gave fake 200; missing submission id, a photo, a
+  1xx area code and a 101-character name gave 400 with their messages; valid gave network error,
+  fallback, then 500 retry because email was unset; the sixth new submission from one IP gave 429
+  and a retry of a counted id was not limited; the browser showed the photo notice and the 429
+  retry screen, and Try Again reused the same submission id.
+- Local production build rendered `intakeMode: false` on /contact.
+- Not run: anything against real TradePulse or Resend, and any Vercel preview deployment.
+
+### Risks
+- The IP limit resets when an instance recycles and is not shared across instances.
+- The fallback email needs `RESEND_API_KEY`, `QUOTE_NOTIFY_EMAIL` and `QUOTE_FROM_EMAIL` in the
+  Preview environment too (HANDOFF above lists them as Production).
+- Field limits mirror TradePulse's contract by hand; change both together.
+
+### Needs Greg
+- Create the intake credential with TradePulse's `npm run intake:new-credential` and run its SQL
+  yourself (production write). Add both env vars to Clearwater's Preview environment only, redeploy
+  the preview, then run the manual test plan in the PR.
+
+### Next action
+- Codex review of the PR, then Greg's credential and Preview env setup and the manual test plan.

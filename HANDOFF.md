@@ -250,10 +250,11 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   It is NOT a reliable distributed production rate limiter. **Reassess production-grade rate
   limiting before Clearwater's live integration is enabled.** TradePulse separately limits 5 new
   requests per homeowner IP per business per hour.
-- Delivery channel (Codex round 1, changes the slice 1b spec): a TradePulse timeout no longer falls
+- Delivery channel (Codex round 1, changes the slice 1b spec; confirmed by Greg, 2026-12-15: keep retry
+  only): a TradePulse timeout no longer falls
   back to email, because TradePulse may already have stored it. Trade-off: if TradePulse hangs
   rather than failing fast, homeowners see "couldn't confirm, try again or call us" instead of an
-  email fallback. Greg may overrule.
+  email fallback.
 - The channel comes back from the browser, so a homeowner (or bot) could ask for the email channel
   directly. It still passes the honeypot, fill time and per-IP limit, like production's form.
 
@@ -293,5 +294,4 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
 
 ### Next action
 - Greg: re-review if wanted (Codex for GitHub is not enabled on this repo; `@codex review` got no
-  response), confirm the timeout trade-off, then the credential and Preview env setup and the
-  manual test plan.
+  response), then the credential and Preview env setup and the manual test plan.

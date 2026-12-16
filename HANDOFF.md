@@ -255,6 +255,14 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   back to email, because TradePulse may already have stored it. Trade-off: if TradePulse hangs
   rather than failing fast, homeowners see "couldn't confirm, try again or call us" instead of an
   email fallback.
+- Known limit of the one-channel rule (Codex round 2, P2, accepted as non-blocking for preview): the
+  channel is remembered only by the browser. If the site's own response is lost after a delivery,
+  the next retry has no channel and can reach the other one, so the contractor could get the same
+  inquiry in TradePulse and by email (same submission id in both). Nothing is lost. Closing it needs
+  shared server-side storage. Reassess with rate limiting before the live integration.
+- `AGENTS.md` lists `app/api/quote/route.ts` under "Do not modify these files" (Codex round 2, P1).
+  Greg's slice 1b prompt directed the route change, so it stands for this PR. `AGENTS.md` itself is
+  unchanged; whether to revise that rule is Greg's call.
 - The channel comes back from the browser, so a homeowner (or bot) could ask for the email channel
   directly. It still passes the honeypot, fill time and per-IP limit, like production's form.
 
@@ -279,6 +287,9 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   fast with an id gave fake 200. Browser: `+1 604 555 0123` became `(604) 555-0123`; after the
   unconfirmed error a reload restored the draft at the contact step with the same id; an edited
   name got a new id; Try Again succeeded and cleared the stored draft.
+- Codex round 2 (GitHub, reviewed `a304f1c`): fixed a restored draft being dropped as spam when sent
+  within 3 s of the reload. `npx tsc --noEmit` exit 0, `npm test` 31 passed, `npm run build` clean.
+  Browser against the mock: Submit pressed right after the restore sent `fillMs` 3034 and was stored.
 
 ### Risks
 - The IP limit resets when an instance recycles and is not shared across instances. Not fit for
@@ -293,5 +304,5 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   the preview, then run the manual test plan in the PR.
 
 ### Next action
-- Greg: re-review if wanted (Codex for GitHub is not enabled on this repo; `@codex review` got no
-  response), then the credential and Preview env setup and the manual test plan.
+- Codex re-review of the new head (Codex for GitHub is now enabled on this repo), Greg's decision on
+  the `AGENTS.md` rule, then the credential and Preview env setup and the manual test plan.

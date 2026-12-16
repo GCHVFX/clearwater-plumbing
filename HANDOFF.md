@@ -261,8 +261,9 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   inquiry in TradePulse and by email (same submission id in both). Nothing is lost. Closing it needs
   shared server-side storage. Reassess with rate limiting before the live integration.
 - `AGENTS.md` lists `app/api/quote/route.ts` under "Do not modify these files" (Codex round 2, P1).
-  Greg's slice 1b prompt directed the route change, so it stands for this PR. `AGENTS.md` itself is
-  unchanged; whether to revise that rule is Greg's call.
+  Greg's slice 1b prompt directed the route change, and Greg approved a written exception in
+  `AGENTS.md` (2026-12-15): TradePulse intake work only, production email-only behaviour unchanged,
+  otherwise the file stays protected.
 - The channel comes back from the browser, so a homeowner (or bot) could ask for the email channel
   directly. It still passes the honeypot, fill time and per-IP limit, like production's form.
 
@@ -304,5 +305,5 @@ Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePul
   the preview, then run the manual test plan in the PR.
 
 ### Next action
-- Codex re-review of the new head (Codex for GitHub is now enabled on this repo), Greg's decision on
-  the `AGENTS.md` rule, then the credential and Preview env setup and the manual test plan.
+- Codex re-review of the new head (Codex for GitHub is now enabled on this repo), then the
+  credential and Preview env setup and the manual test plan.

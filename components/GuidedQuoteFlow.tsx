@@ -10,6 +10,7 @@ import {
   INTAKE_DESCRIPTION_MAX,
   INTAKE_EMAIL_MAX,
   INTAKE_NAME_MAX,
+  MIN_FILL_MS,
   STORED_SUBMISSION_KEY,
   intakeFieldError,
   newSubmissionId,
@@ -86,6 +87,10 @@ export default function GuidedQuoteFlow({ intakeMode = false }: { intakeMode?: b
     // so the homeowner neither retypes it nor sends it again under a new id.
     const stored = parseStoredSubmission(readStoredSubmission());
     if (!stored) return;
+    // These details were filled in before the reload. Without this, a retry sent
+    // within the minimum fill time would be taken for a bot and dropped behind
+    // a fake success.
+    startedAtRef.current = Date.now() - MIN_FILL_MS;
     const f = stored.fields;
     setServiceType(f.serviceType);
     setLocation(f.location);

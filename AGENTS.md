@@ -22,6 +22,10 @@ web design subscriptions to trades businesses in BC, Canada.
 - app/globals.css
 - tailwind.config.ts
 
+Exception (Greg, 2026-12-15): `app/api/quote/route.ts` may be changed for the TradePulse intake
+integration only (the preview-gated path in `lib/tradepulse-intake.ts` and its email fallback).
+The production email-only behaviour must stay the same. For anything else the file stays protected.
+
 ### Customize only these files per contractor
 - public/logo.png and public/icon.png
 - app/layout.tsx (metadata only)

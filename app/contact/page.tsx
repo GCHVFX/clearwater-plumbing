@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import GuidedQuoteFlow from '@/components/GuidedQuoteFlow';
 import { CONTRACTOR } from '@/lib/contractor';
+import { isIntakeEnabled } from '@/lib/tradepulse-intake';
 
 export const metadata = {
   title: 'Get a Quote | Clearwater Plumbing',
@@ -69,7 +70,7 @@ export default function Contact() {
             {/* Guided Quote Flow */}
             <div>
               <Suspense fallback={<div style={{ padding: '2rem', textAlign: 'center', color: '#64748b' }}>Loading...</div>}>
-                <GuidedQuoteFlow />
+                <GuidedQuoteFlow intakeMode={isIntakeEnabled(process.env)} />
               </Suspense>
             </div>
 

@@ -199,3 +199,111 @@ review (GPT-6.2, Effort Unknown, Session type Review). The user lifted the do-no
 - Proposed (not committed) CLAUDE.md wording for the quote route line: "app/api/quote/route.ts:
   edit only with explicit user approval. It emails submissions via Resend and must never hold
   a TradePulse or Supabase credential."
+
+
+## TradePulse intake on preview: PR open, NOT merged (2026-12-14 18:16 PT, Claude Opus 5.5)
+
+**Supersedes** "TradePulse reconnection ... Unchanged by this task" above. Simple Mode slice 1b part 2.
+Source: Claude Chat (Claude Opus 5.5, Effort High, Session type Other). TradePulse part 1 (intake
+`details`) merged as `034602a` and is live on tradepulse-estimates.com.
+
+### State
+- Branch `feat/tradepulse-intake`, PR GCHVFX/clearwater-plumbing#1. Code commits `4b1bd3b` and the
+  limiter fix after it. PR open, not merged, not deployed.
+- Production is unchanged and stays email-only: the TradePulse path runs only when
+  `VERCEL_ENV === "preview"` AND `TRADEPULSE_INTAKE_URL` (https) AND `TRADEPULSE_INTAKE_KEY` are set,
+  server-side (never `NEXT_PUBLIC`). The gate is `intakeConfig()` in `lib/tradepulse-intake.ts`.
+
+### What changed
+- `lib/tradepulse-intake.ts` (pure, no imports): gate, outcome mapping, field limits matching
+  TradePulse's contract, in-memory per-IP limiter, payload builder with `details`.
+- `app/api/quote/route.ts`: intake path only: honeypot or fill time under 3 s fakes success; field
+  checks; photos refused with a message; 5 requests per homeowner IP per hour; POST with 8 s
+  timeout and `redirect: 'manual'`. Outcomes: 200/201 with a valid body is success; 400 "check your
+  details"; 401 generic retry, logged; 429 "Too many requests"; other 4xx rejected. One submission,
+  one channel (Codex round 1): only proof TradePulse does not have it (5xx, a 3xx, or a connection
+  that never opened) falls back to the Resend email (same submission id,
+  `Idempotency-Key: clearwater-quote-fallback/<id>`). A timeout, mid-request failure, 2xx with a
+  bad body or other status is "unconfirmed" (503, `channel: "tradepulse"`): retries go to TradePulse
+  only, which deduplicates. Once the email was attempted the response says `channel: "email"` and
+  retries go to Resend only. No 4xx ever falls back. A form with no submission id (loaded before
+  the intake was switched on) gets a visible 409 "page is out of date", never the fake success.
+  The email-only path is the same code, moved into `resendConfig()` / `sendQuoteEmail()`.
+- `components/GuidedQuoteFlow.tsx`: `intakeMode` prop (default false). In every mode it sends a
+  `submissionId` tied to the exact details (same details reuse the id and channel, changed details
+  get a new id, success clears it), `fillMs`, and the held channel; the email-only route ignores
+  them. Intake mode only: an unconfirmed submission is kept in sessionStorage
+  (`clearwater-quote-pending`) and restored at the contact step after a reload; photo upload
+  hidden; length caps (name 100, email 254, address 200, description 1900); a 400 keeps the
+  homeowner on the form. `app/contact/page.tsx` passes only the boolean.
+- `lib/phone-input.ts`: the phone formatter, which now keeps all ten digits of a pasted or
+  autofilled +1 number (this also fixes the production form, which used to drop the last digit).
+- Route comment reworded: the site may hold only the scoped intake credential, server-side, never a
+  Supabase credential or service key.
+- `npm test` runs `node --test tests/tradepulse-intake.test.mjs` (no test framework in this repo).
+
+### Decisions
+- Per-IP limit (Greg, 2026-12-14, option B): bounded in-memory limiter, 5 requests per homeowner IP
+  per hour, every request counted (retries included), applied before the TradePulse call and the
+  fallback email, intake preview path only. No new dependencies, tables or paid services.
+- It is best effort and per instance: not shared across instances, lost when an instance recycles.
+  It is NOT a reliable distributed production rate limiter. **Reassess production-grade rate
+  limiting before Clearwater's live integration is enabled.** TradePulse separately limits 5 new
+  requests per homeowner IP per business per hour.
+- Delivery channel (Codex round 1, changes the slice 1b spec; confirmed by Greg, 2026-12-15: keep retry
+  only): a TradePulse timeout no longer falls
+  back to email, because TradePulse may already have stored it. Trade-off: if TradePulse hangs
+  rather than failing fast, homeowners see "couldn't confirm, try again or call us" instead of an
+  email fallback.
+- Known limit of the one-channel rule (Codex round 2, P2, accepted as non-blocking for preview): the
+  channel is remembered only by the browser. If the site's own response is lost after a delivery,
+  the next retry has no channel and can reach the other one, so the contractor could get the same
+  inquiry in TradePulse and by email (same submission id in both). Nothing is lost. Closing it needs
+  shared server-side storage. Reassess with rate limiting before the live integration.
+- `AGENTS.md` lists `app/api/quote/route.ts` under "Do not modify these files" (Codex round 2, P1).
+  Greg's slice 1b prompt directed the route change, and Greg approved a written exception in
+  `AGENTS.md` (2026-12-15): TradePulse intake work only, production email-only behaviour unchanged,
+  otherwise the file stays protected.
+- The channel comes back from the browser, so a homeowner (or bot) could ask for the email channel
+  directly. It still passes the honeypot, fill time and per-IP limit, like production's form.
+
+### Verification actually run
+- `npx tsc --noEmit`: exit 0. `npm test`: 23 passed (also after the limiter fix). `npm run build`:
+  clean, 7 routes.
+- `git diff --check`: clean.
+- Local dev in intake mode (fake key, unreachable https URL, Resend vars blanked so nothing could be
+  sent): honeypot, missing and too-fast fill time gave fake 200; missing submission id, a photo, a
+  1xx area code and a 101-character name gave 400 with their messages; valid gave network error,
+  fallback, then 500 retry because email was unset; the sixth new submission from one IP gave 429;
+  the browser showed the photo notice and the 429 retry screen, and Try Again reused the same
+  submission id. (That local run used the first limiter, which exempted retries of a counted id;
+  the limiter now counts every request, covered by `npm test`, not re-run locally.)
+- Local production build rendered `intakeMode: false` on /contact.
+- Codex round 1 fixes (Codex reviewed `7950f18` in the Codex app, not on GitHub): `npx tsc
+  --noEmit` exit 0; `npm test` 31 passed; `npm run build` clean with `intakeMode: false`;
+  `git diff --check` clean. Local dev against an HTTPS mock of TradePulse (self-signed, Resend vars
+  blank): no submission id gave 409; stored-then-hung gave 503 `channel: tradepulse` after 8 s and
+  the held retry got the duplicate success with no email; 503 gave fallback; held-to-TradePulse
+  plus 503 gave 503 with no email; held-to-email skipped TradePulse; 400 did not fall back; too
+  fast with an id gave fake 200. Browser: `+1 604 555 0123` became `(604) 555-0123`; after the
+  unconfirmed error a reload restored the draft at the contact step with the same id; an edited
+  name got a new id; Try Again succeeded and cleared the stored draft.
+- Codex round 2 (GitHub, reviewed `a304f1c`): fixed a restored draft being dropped as spam when sent
+  within 3 s of the reload. `npx tsc --noEmit` exit 0, `npm test` 31 passed, `npm run build` clean.
+  Browser against the mock: Submit pressed right after the restore sent `fillMs` 3034 and was stored.
+
+### Risks
+- The IP limit resets when an instance recycles and is not shared across instances. Not fit for
+  the live site as is (see Decisions).
+- The fallback email needs `RESEND_API_KEY`, `QUOTE_NOTIFY_EMAIL` and `QUOTE_FROM_EMAIL` in the
+  Preview environment too (HANDOFF above lists them as Production).
+- Field limits mirror TradePulse's contract by hand; change both together.
+
+### Needs Greg
+- Create the intake credential with TradePulse's `npm run intake:new-credential` and run its SQL
+  yourself (production write). Add both env vars to Clearwater's Preview environment only, redeploy
+  the preview, then run the manual test plan in the PR.
+
+### Next action
+- Codex re-review of the new head (Codex for GitHub is now enabled on this repo), then the
+  credential and Preview env setup and the manual test plan.
